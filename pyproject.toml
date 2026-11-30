@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+# Used by `python -m pytest --cov` (requires pytest-cov); not needed for plain test runs.
+[tool.coverage.run]
+source = ["deep_search/core"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true

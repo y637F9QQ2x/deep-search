@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Deep Search",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Hex, YARA, regex, text, integer and IL/Pseudo C search with clickable reports",
+  "longdescription": "Deep Search adds a Plugins > Deep Search menu with fast, cancellable searches that end in a report whose addresses you can click.\n\n* Hex Pattern: 4D 5A ?? 00, nibble (4?) and bit (b0100????) wildcards, \\x4D\\x5A, 0x4D, 0x5A and code-style masks (xx??).\n* YARA Hex String: jumps [2-4] and [-], alternations ( 4D | 5A 90 ), ~ negation and comments, matched in linear time.\n* Regular Expression: Python bytes regexes with capture groups.\n* Text String: any encoding (ASCII, UTF-8/16/32, Latin-1, cp932, EBCDIC ...), full Unicode ignore-case, NUL-terminated, every single-byte XOR key or base64 forms.\n* Integer Value: 8/16/32/64-bit values in little or big endian, such as pointers to an address.\n* IL Text: substring, whole-word or regex search of disassembly, LLIL, MLIL, HLIL, Pseudo C and SSA listings, in all functions, the current function or the selection.\n\nSearches cover all, executable or data segments, the whole view, the selection or the raw file (unmapped bytes included). Results can be tagged and highlighted (one undo step), saved as CSV or JSON, visited with Find Next / Find Previous, and repeated from a per-database history.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install with the Extension Manager (Plugins > Manage Extensions), or copy this folder into the Binary Ninja user plugins folder and restart Binary Ninja.",
+    "Linux": "Install with the Extension Manager (Plugins > Manage Extensions), or copy this folder into the Binary Ninja user plugins folder and restart Binary Ninja.",
+    "Windows": "Install with the Extension Manager (Plugins > Manage Extensions), or copy this folder into the Binary Ninja user plugins folder and restart Binary Ninja."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

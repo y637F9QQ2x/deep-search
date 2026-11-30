@@ -1,0 +1,455 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import binaryninja
+from deep_search import bn_adapter
+from deep_search.core.errors import ParseError
+from deep_search.core.models import Location
+from deep_search.core.query import SearchQuery, highlights_to_json
+
+CYAN = binaryninja.HighlightStandardColor.CyanHighlightColor
+
+
+def byte_query(text, kind="hex", **kwargs):
+    return SearchQuery(kind, text, **kwargs)
+
+
+# --------------------------------------------------------------------------
+# view helpers
+# --------------------------------------------------------------------------
+def test_view_name(sample_view):
+    assert bn_adapter.view_name(sample_view) == "sample.exe"
+    assert bn_adapter.view_name(SimpleNamespace()) == "binary view"
+    assert bn_adapter.view_name(SimpleNamespace(file=SimpleNamespace(filename=""))) == "binary view"
+
+
+def test_segment_ranges(sample_view):
+    assert bn_adapter.segment_ranges(sample_view) == [(0x400000, 0x403000)]
+    assert bn_adapter.segment_ranges(sample_view, "executable") == [(0x400000, 0x401000)]
+    assert bn_adapter.segment_ranges(sample_view, "data") == [(0x401000, 0x403000)]
+
+
+def test_segment_ranges_skip_unreadable_and_broken_segments():
+    bv = binaryninja.BinaryView(b"\x00" * 0x100, start=0)
+    bv.add_segment(0x00, 0x10, binaryninja.SegmentFlag.SegmentWritable)  # not readable
+    bv.add_segment(0x20, 0x10, binaryninja.SegmentFlag.SegmentReadable)
+
+    class Broken:
+        @property
+        def start(self):
+            raise RuntimeError("segment went away")
+
+    bv._segments.append(Broken())
+    assert bn_adapter.segment_ranges(bv) == [(0x20, 0x30)]
+
+
+def test_scope_ranges(sample_view):
+    assert bn_adapter.scope_ranges(sample_view, byte_query("4D")) == ([(0x400000, 0x403000)], [])
+    assert bn_adapter.scope_ranges(sample_view, byte_query("4D", scope="executable"))[0] == [(0x400000, 0x401000)]
+    assert bn_adapter.scope_ranges(sample_view, byte_query("4D", scope="view"))[0] == [(0x400000, 0x403000)]
+    selection = byte_query("4D", scope="selection", selection=(0x401000, 0x401010))
+    assert bn_adapter.scope_ranges(sample_view, selection) == ([(0x401000, 0x401010)], [])
+    assert bn_adapter.scope_label(selection) == "Selection 0x401000-0x401010"
+    assert bn_adapter.scope_label(byte_query("4D", scope="data")) == "Non-executable segments"
+
+
+def test_view_without_segments_falls_back_to_the_whole_view():
+    bv = binaryninja.BinaryView(b"MZ\x90\x00", start=0x1000)
+    ranges, notes = bn_adapter.scope_ranges(bv, byte_query("4D"))
+    assert ranges == [(0x1000, 0x1004)] and "whole view" in notes[0]
+    assert bn_adapter.scope_ranges(bv, byte_query("4D", scope="executable")) == ([], [])
+    assert bn_adapter.view_ranges(SimpleNamespace()) == []
+
+
+def test_reader(sample_view):
+    read = bn_adapter.make_reader(sample_view)
+    assert read(0x401010, 5) == b"Hello"
+    assert read(0x402800, 4) == b""
+
+
+def test_resolve_location(sample_view):
+    assert bn_adapter.resolve_location(sample_view, 0x400013) == Location((".text",), "check_mz", 0x400010)
+    assert bn_adapter.resolve_location(sample_view, 0x401100) == Location((".rdata",))
+    assert bn_adapter.resolve_location(sample_view, 0x900000) == Location()
+    sample_view.add_section(".alias", 0x401000, 0x200)
+    assert bn_adapter.resolve_location(sample_view, 0x401100).sections == (".alias", ".rdata")
+
+
+def test_resolve_location_tolerates_broken_objects():
+    class Unnamed:
+        start = 0x10
+
+        @property
+        def name(self):
+            raise RuntimeError("no name")
+
+    view = SimpleNamespace(
+        get_sections_at=lambda address: [SimpleNamespace(name=None), SimpleNamespace(name=".x")],
+        get_functions_containing=lambda address: [SimpleNamespace(start="bad"), Unnamed()],
+    )
+    assert bn_adapter.resolve_location(view, 0x12) == Location((".x",), "", 0x10)
+    failing = SimpleNamespace()
+    assert bn_adapter.resolve_location(failing, 0x12) == Location()
+
+
+# --------------------------------------------------------------------------
+# byte search
+# --------------------------------------------------------------------------
+def test_run_byte_search(sample_view):
+    outcome = bn_adapter.run_byte_search(sample_view, byte_query("4D 5A"))
+    assert [hit.address for hit in outcome.hits] == [0x400013, 0x401100]
+    assert outcome.hits[0].location == Location((".text",), "check_mz", 0x400010)
+    assert outcome.hits[1].location == Location((".rdata",))
+    assert outcome.result.unreadable == [(0x402800, 0x402900)]
+    assert outcome.scope == "All segments" and outcome.notes == []
+    assert outcome.pattern.canonical == "4D 5A"
+
+
+def test_run_byte_search_scopes_and_kinds(sample_view):
+    executable = bn_adapter.run_byte_search(sample_view, byte_query("4D 5A", scope="executable"))
+    assert [hit.address for hit in executable.hits] == [0x400013]
+    wide = bn_adapter.run_byte_search(sample_view, byte_query("Hello World", "string", encoding="utf16le"))
+    assert [hit.address for hit in wide.hits] == [0x401040]
+    both = bn_adapter.run_byte_search(
+        sample_view, byte_query("hello world", "string", encoding="ascii+utf16le", ignore_case=True)
+    )
+    assert [hit.address for hit in both.hits] == [0x401010, 0x401040, 0x402100]
+    yara = bn_adapter.run_byte_search(sample_view, byte_query("{ 68 [4] E8 }", "yara_hex"))
+    assert [(hit.address, hit.match.length) for hit in yara.hits] == [(0x400043, 6)]
+    regex = bn_adapter.run_byte_search(sample_view, byte_query(r"Hello\x20W", "regex"))
+    assert [hit.address for hit in regex.hits] == [0x401010]
+    selected = bn_adapter.run_byte_search(
+        sample_view, byte_query("4D 5A", scope="selection", selection=(0x401000, 0x401200))
+    )
+    assert [hit.address for hit in selected.hits] == [0x401100]
+
+
+def test_run_byte_search_limits_and_cancellation(sample_view):
+    limited = bn_adapter.run_byte_search(sample_view, byte_query("00"), max_results=5)
+    assert len(limited.hits) == 5 and limited.result.truncated
+    calls = []
+
+    def cancelled():
+        calls.append(1)
+        return len(calls) > 1
+
+    outcome = bn_adapter.run_byte_search(sample_view, byte_query("00"), max_results=600, chunk_size=0x100,
+                                         cancelled=cancelled)
+    assert outcome.result.cancelled and not outcome.result.truncated
+    assert 0 < len(outcome.hits) < 0x100 and all(hit.address < 0x400100 for hit in outcome.hits)
+    # the partial results still have their locations (they are what the report shows)
+    assert all(hit.location.sections == (".text",) for hit in outcome.hits)
+    with pytest.raises(ParseError):
+        bn_adapter.run_byte_search(sample_view, byte_query("4G"))
+
+
+def test_cancelling_location_resolution_keeps_the_reported_rows(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_REPORT_ROWS", 100)
+    resolved = []
+    scanned = []
+    real_resolve, real_scan = bn_adapter.resolve_location, bn_adapter.scan
+
+    def counting_resolve(bv, address):
+        resolved.append(address)
+        return real_resolve(bv, address)
+
+    def recording_scan(*args, **kwargs):
+        result = real_scan(*args, **kwargs)
+        scanned.append(result)
+        return result
+
+    monkeypatch.setattr(bn_adapter, "resolve_location", counting_resolve)
+    monkeypatch.setattr(bn_adapter, "scan", recording_scan)
+
+    def search(cancelled):
+        resolved.clear()
+        scanned.clear()
+        return bn_adapter.run_byte_search(sample_view, byte_query("00"), max_results=600, cancelled=cancelled)
+
+    # the scan is not cancelled; the check at hit 0 passes and the cancel is seen at hit 256
+    late = search(lambda: len(resolved) >= 1)
+    assert late.result.cancelled and late.result.truncated and len(late.hits) == 600
+    assert all(hit.location.sections for hit in late.hits[:256])
+    assert all(hit.location == Location() for hit in late.hits[256:])
+    # the cancel arrives right after the scan: the first MAX_REPORT_ROWS hits keep their location
+    early = search(lambda: bool(scanned))
+    assert early.result.cancelled and len(resolved) == 100
+    assert all(hit.location.sections for hit in early.hits[:100])
+    assert all(hit.location == Location() for hit in early.hits[100:])
+    # cancelled before the scan started: nothing is found
+    assert search(lambda: True).hits == []
+
+
+# --------------------------------------------------------------------------
+# IL text
+# --------------------------------------------------------------------------
+def test_function_lines_for_every_level(sample_view):
+    check_mz, helper = sample_view.functions
+    disassembly = bn_adapter.function_lines(check_mz, "disassembly")
+    assert disassembly[0] == (0x400010, "cmp     word [ecx], 0x5a4d") and len(disassembly) == 4
+    assert bn_adapter.function_lines(check_mz, "llil")[1] == (0x400017, "eax = 1")
+    assert bn_adapter.function_lines(check_mz, "mlil") == [(0x400010, "if ([arg1].w != 0x5a4d) then 1 else 3"),
+                                                          (0x400017, "return 1")]
+    assert bn_adapter.function_lines(check_mz, "hlil") == [(0x400010, "if (*arg1 == 0x5a4d)"), (0x400017, "    return   1;")]
+    assert bn_adapter.function_lines(helper, "mlil") is None  # raises
+    assert bn_adapter.function_lines(helper, "hlil") is None  # unavailable
+    assert bn_adapter.function_lines(helper, "pseudo_c") is None
+    assert bn_adapter.function_lines(check_mz, "disassembly", max_lines=2) == disassembly[:2]
+
+
+def test_function_lines_hlil_without_root_uses_instructions(sample_view):
+    check_mz = sample_view.functions[0]
+    check_mz.il["hlil"] = binaryninja.FakeILFunction([(0x400010, "if (x)"), (0x400017, "return 1")])
+    assert bn_adapter.function_lines(check_mz, "hlil") == [(0x400010, "if (x)"), (0x400017, "return 1")]
+    check_mz.il["llil"] = binaryninja.FakeILFunction([(0x400010, "a"), (0x400011, "b"), (0x400012, "c")])
+    assert bn_adapter.function_lines(check_mz, "llil", max_lines=2) == [(0x400010, "a"), (0x400011, "b")]
+    check_mz.il["hlil"] = binaryninja.FakeILFunction([], lines=[(0x400010, "a"), (0x400011, "b"), (0x400012, "c")])
+    assert bn_adapter.function_lines(check_mz, "hlil", max_lines=1) == [(0x400010, "a")]
+
+
+def test_function_lines_skip_entries_without_an_address():
+    function = SimpleNamespace(
+        instructions=[([], None), ([SimpleNamespace(text="nop")], 0x10)],
+        llil=SimpleNamespace(instructions=[SimpleNamespace(address=None), SimpleNamespace(address=0x20)]),
+    )
+    assert bn_adapter.function_lines(function, "disassembly") == [(0x10, "nop")]
+    assert [address for address, _text in bn_adapter.function_lines(function, "llil")] == [0x20]
+
+
+def test_broken_cancel_callback_stops_il_search(sample_view):
+    def cancelled():
+        raise RuntimeError("task deleted")
+
+    outcome = bn_adapter.run_il_search(sample_view, SearchQuery("il", "e"), cancelled=cancelled)
+    assert outcome.cancelled and outcome.functions == 0
+
+
+def test_run_il_search(sample_view):
+    outcome = bn_adapter.run_il_search(sample_view, SearchQuery("il", "RETURN 1", ignore_case=True))
+    assert [(hit.address, hit.function, hit.function_start) for hit in outcome.hits] == [(0x400017, "check_mz", 0x400010)]
+    assert (outcome.functions, outcome.failed, outcome.lines) == (1, 1, 2)
+    sensitive = bn_adapter.run_il_search(sample_view, SearchQuery("il", "RETURN 1", ignore_case=False))
+    assert sensitive.hits == []
+    llil = bn_adapter.run_il_search(sample_view, SearchQuery("il", "push(0x401010)", il_level="llil", ignore_case=True))
+    assert [(hit.address, hit.function) for hit in llil.hits] == [(0x400043, "helper")]
+    disassembly = bn_adapter.run_il_search(
+        sample_view, SearchQuery("il", "cmp word [ ecx ],0x5a4d", il_level="disassembly", ignore_case=True)
+    )
+    assert [hit.address for hit in disassembly.hits] == [0x400010]
+
+
+def test_run_il_search_limits_progress_and_cancel(sample_view):
+    progress = []
+    outcome = bn_adapter.run_il_search(sample_view, SearchQuery("il", "e", il_level="disassembly", ignore_case=True),
+                                       max_results=3, progress=lambda index, total: progress.append((index, total)))
+    assert len(outcome.hits) == 3 and outcome.truncated and progress == [(0, 2)]
+    cancelled = bn_adapter.run_il_search(sample_view, SearchQuery("il", "e", ignore_case=True), cancelled=lambda: True)
+    assert cancelled.cancelled and cancelled.hits == [] and cancelled.functions == 0
+    broken = bn_adapter.run_il_search(sample_view, SearchQuery("il", "e", il_level="llil", ignore_case=True),
+                                      progress=lambda index, total: 1 / 0)
+    assert broken.functions == 2
+    only = bn_adapter.run_il_search(sample_view, SearchQuery("il", "push", il_level="disassembly", ignore_case=True),
+                                    functions=[sample_view.functions[1]])
+    assert [hit.function for hit in only.hits] == ["helper", "helper"]
+    with pytest.raises(ParseError):
+        bn_adapter.run_il_search(sample_view, byte_query("4D"))
+    with pytest.raises(ValueError):
+        bn_adapter.run_il_search(sample_view, SearchQuery("il", "e"), max_results=0)
+
+
+def test_run_il_search_caps_function_count(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_IL_FUNCTIONS", 1)
+    outcome = bn_adapter.run_il_search(sample_view, SearchQuery("il", "push", il_level="disassembly", ignore_case=True))
+    assert outcome.hits == [] and outcome.functions == 1 and "first 1 functions" in outcome.notes[0]
+
+
+# --------------------------------------------------------------------------
+# undo grouping
+# --------------------------------------------------------------------------
+def test_undo_group_uses_undoable_transaction(sample_view):
+    with bn_adapter.undo_group(sample_view):
+        sample_view.create_tag_type("T", "t")
+        sample_view.add_tag(0x401000, "T", "x")
+    assert sample_view.undo_log == ["begin", "commit"]
+    with pytest.raises(RuntimeError):
+        with bn_adapter.undo_group(sample_view):
+            sample_view.add_tag(0x401004, "T", "y")
+            raise RuntimeError("boom")
+    assert sample_view.undo_log[-1] == "revert"
+    assert sample_view.all_tags() == [(0x401000, "T", "x")]
+
+
+def test_undo_group_falls_back_to_begin_and_commit():
+    log = []
+    view = SimpleNamespace(begin_undo_actions=lambda: log.append("begin") or "id-1",
+                           commit_undo_actions=lambda state=None: log.append(("commit", state)))
+    with bn_adapter.undo_group(view):
+        log.append("work")
+    assert log == ["begin", "work", ("commit", "id-1")]
+
+    def failing_begin():
+        raise RuntimeError("old API")
+
+    log.clear()
+    view = SimpleNamespace(begin_undo_actions=failing_begin, commit_undo_actions=lambda *a: log.append(("commit",) + a))
+    with bn_adapter.undo_group(view):
+        pass
+    assert log == [("commit",)]
+
+    def failing_commit(*args):
+        raise RuntimeError("nope")
+
+    with bn_adapter.undo_group(SimpleNamespace(commit_undo_actions=failing_commit)):
+        pass
+    with bn_adapter.undo_group(SimpleNamespace()):
+        pass
+
+
+# --------------------------------------------------------------------------
+# tags and highlights
+# --------------------------------------------------------------------------
+def test_tag_texts():
+    assert bn_adapter.tag_text("hex 4D", 1) == "hex 4D (1 byte)"
+    assert bn_adapter.tag_text("hex 4D", 2) == "hex 4D (2 bytes)"
+    assert len(bn_adapter.tag_text("x" * 500, 2)) == bn_adapter.MAX_TAG_TEXT
+    assert bn_adapter.il_tag_text("y" * 500).endswith("...")
+
+
+def test_apply_tags(sample_view):
+    items = [(0x400013, "hex 4D 5A (2 bytes)"), (0x401100, "hex 4D 5A (2 bytes)")]
+    assert bn_adapter.apply_tags(sample_view, items, 100) == (2, 0)
+    assert sample_view.get_tag_type(bn_adapter.TAG_TYPE_NAME).icon == bn_adapter.TAG_ICON
+    check_mz = sample_view.functions[0]
+    assert [tag.data for tag in check_mz.get_tags_at(0x400013)] == ["hex 4D 5A (2 bytes)"]
+    assert [tag.data for tag in sample_view.get_tags_at(0x401100)] == ["hex 4D 5A (2 bytes)"]
+    # same text at the same address is not added twice, other texts are
+    assert bn_adapter.apply_tags(sample_view, items, 100) == (0, 2)
+    assert bn_adapter.apply_tags(sample_view, [(0x401100, "other")], 100) == (1, 0)
+    assert len(sample_view.all_tags()) == 3
+    assert len(sample_view.tag_types) == 1
+
+
+def test_apply_tags_limits(sample_view):
+    items = [(0x401000 + i, "t") for i in range(10)]
+    assert bn_adapter.apply_tags(sample_view, items, 4) == (4, 0)
+    assert bn_adapter.apply_tags(sample_view, [], 4) == (0, 0)
+    assert bn_adapter.apply_tags(sample_view, items, 0) == (0, 0)
+
+    class NoTags:
+        def get_tag_type(self, name):
+            return None
+
+        def create_tag_type(self, name, icon):
+            return None
+
+    assert bn_adapter.apply_tags(NoTags(), items, 4) == (0, 0)
+
+
+def test_apply_and_clear_highlights(sample_view):
+    records = bn_adapter.apply_highlights(sample_view, [0x400013, 0x400014, 0x401100, 0x400048, 0x400049])
+    assert records == [(0x400010, 0x400010), (0x400040, 0x400048)]
+    check_mz, helper = sample_view.functions
+    assert check_mz.get_instr_highlight(0x400010).color == CYAN
+    assert helper.get_instr_highlight(0x400048).color == CYAN
+    # the user re-colors one instruction: it is left alone
+    helper.set_user_instr_highlight(0x400048, binaryninja.HighlightStandardColor.RedHighlightColor)
+    assert bn_adapter.clear_highlights(sample_view, records + [(0x999999, 1)]) == 1
+    assert check_mz.highlights == {}
+    assert helper.get_instr_highlight(0x400048).color == binaryninja.HighlightStandardColor.RedHighlightColor
+    assert bn_adapter.apply_highlights(sample_view, [0x400010, 0x400017], limit=1) == [(0x400010, 0x400010)]
+
+
+def test_clear_highlights_skips_functions_that_fail(sample_view):
+    check_mz = sample_view.functions[0]
+    check_mz.set_user_instr_highlight(0x400010, CYAN)
+
+    def broken(addr, arch=None):
+        raise RuntimeError("function was deleted")
+
+    check_mz.get_instr_highlight = broken
+    assert bn_adapter.clear_highlights(sample_view, [(0x400010, 0x400010)]) == 0
+
+
+def test_color_value_handles_styles():
+    assert bn_adapter._color_value(binaryninja.HighlightColor(CYAN)) == int(CYAN)
+    assert bn_adapter._color_value(binaryninja.HighlightColor(red=1, green=2, blue=3)) is None
+    assert bn_adapter._color_value(CYAN) == int(CYAN)
+    assert bn_adapter._color_value(SimpleNamespace(style="weird")) is None
+    assert bn_adapter._color_value(SimpleNamespace(color="cyan")) is None
+
+
+def test_instruction_start_tolerates_failures():
+    assert bn_adapter.instruction_start(SimpleNamespace(get_basic_block_at=lambda a: None), 5) is None
+    assert bn_adapter.instruction_start(SimpleNamespace(), 5) is None
+    block = SimpleNamespace(get_instruction_containing_address=lambda a: (False, 0))
+    assert bn_adapter.instruction_start(SimpleNamespace(get_basic_block_at=lambda a: block), 5) is None
+
+
+# --------------------------------------------------------------------------
+# metadata
+# --------------------------------------------------------------------------
+def test_history_storage(sample_view):
+    assert bn_adapter.load_history(sample_view) == []
+    history = [SearchQuery("hex", "4D 5A"), SearchQuery("il", "call")]
+    assert bn_adapter.save_history(sample_view, history)
+    assert bn_adapter.load_history(sample_view) == history
+    sample_view.store_metadata(bn_adapter.HISTORY_KEY, "{corrupt")
+    assert bn_adapter.load_history(sample_view) == []
+    sample_view.store_metadata(bn_adapter.HISTORY_KEY, [1, 2, 3])
+    assert bn_adapter.load_history(sample_view) == []
+
+    class ReadOnly:
+        def store_metadata(self, key, value):
+            raise RuntimeError("database is read-only")
+
+        def query_metadata(self, key):
+            raise RuntimeError("broken")
+
+    assert not bn_adapter.save_history(ReadOnly(), history)
+    assert bn_adapter.load_history(ReadOnly()) == []
+
+
+def test_highlight_record_storage(sample_view):
+    assert bn_adapter.load_highlight_records(sample_view) == []
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    assert bn_adapter.remember_highlights(sample_view, [(3, 4), (1, 2)])
+    assert bn_adapter.load_highlight_records(sample_view) == [(1, 2), (3, 4)]
+    sample_view.store_metadata(bn_adapter.HIGHLIGHTS_KEY, "nonsense")
+    assert bn_adapter.load_highlight_records(sample_view) == []
+
+    class ReadOnly:
+        def query_metadata(self, key):
+            raise KeyError(key)
+
+        def store_metadata(self, key, value):
+            raise RuntimeError("read-only")
+
+    assert not bn_adapter.remember_highlights(ReadOnly(), [(1, 2)])
+
+
+def test_clear_annotations(sample_view):
+    assert bn_adapter.clear_annotations(sample_view) == (0, 0)
+    bn_adapter.apply_tags(sample_view, [(0x400013, "a"), (0x401100, "b")], 10)
+    records = bn_adapter.apply_highlights(sample_view, [0x400013])
+    bn_adapter.remember_highlights(sample_view, records)
+    sample_view.create_tag_type("Mine", "m")
+    sample_view.add_tag(0x401000, "Mine", "keep me")
+    assert bn_adapter.clear_annotations(sample_view) == (2, 1)
+    assert sample_view.all_tags() == [(0x401000, "Mine", "keep me")]
+    assert sample_view.functions[0].highlights == {}
+    with pytest.raises(KeyError):
+        sample_view.query_metadata(bn_adapter.HIGHLIGHTS_KEY)
+    assert sample_view.undo_log[-2:] == ["begin", "commit"]
+
+
+def test_clear_annotations_survives_metadata_removal_failure(sample_view):
+    sample_view.store_metadata(bn_adapter.HIGHLIGHTS_KEY, highlights_to_json([(0x400010, 0x400010)]))
+
+    def refuse(key):
+        raise RuntimeError("cannot remove")
+
+    sample_view.remove_metadata = refuse
+    assert bn_adapter.clear_annotations(sample_view) == (0, 0)

@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import deep_search.core.query as query_module
+from deep_search.core.errors import ParseError
+from deep_search.core.pattern import MAX_PATTERN_CHARS
+from deep_search.core.query import (
+    MAX_HIGHLIGHTS,
+    MAX_HISTORY,
+    MAX_JSON_INT_DIGITS,
+    MAX_STORED_JSON,
+    SearchQuery,
+    dump_json,
+    highlights_from_json,
+    highlights_to_json,
+    history_from_json,
+    history_to_json,
+    load_json,
+    remember,
+)
+from deep_search.core.text_search import MAX_QUERY_CHARS
+
+
+# --------------------------------------------------------------------------
+# SearchQuery
+# --------------------------------------------------------------------------
+def test_defaults_and_normalization():
+    query = SearchQuery("YARA", "4D 5A")
+    assert query.kind == "yara_hex" and query.scope == "segments" and query.il_level == "hlil"
+    assert query.is_byte_search
+    string = SearchQuery("text", "abc", encoding="Wide+ASCII", ignore_case=True)
+    assert string.kind == "string" and string.encoding == "utf16le+ascii"
+
+
+def test_irrelevant_options_are_reset():
+    assert SearchQuery("hex", "4D", encoding="utf16le", ignore_case=True, il_level="llil") == SearchQuery("hex", "4D")
+    assert SearchQuery("regex", "a", encoding="bogus").encoding == "ascii"
+    il = SearchQuery("il", "call", overlapping=True, scope="selection", selection=(1, 2), encoding="x", il_level="mlil")
+    assert (il.overlapping, il.scope, il.selection, il.encoding, il.il_level) == (False, "segments", None, "ascii", "mlil")
+    assert not il.is_byte_search
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"kind": "glob", "text": "x"},
+        {"kind": 5, "text": "x"},
+        {"kind": "hex", "text": ""},
+        {"kind": "hex", "text": None},
+        {"kind": "hex", "text": "4D", "scope": "everywhere"},
+        {"kind": "hex", "text": "4D", "scope": None},
+        {"kind": "hex", "text": "4D", "overlapping": "no"},
+        {"kind": "regex", "text": "a", "ignore_case": 1},
+        {"kind": "string", "text": "a", "encoding": "ebcdic"},
+        {"kind": "string", "text": "a", "encoding": None},
+        {"kind": "il", "text": "a", "il_level": "pseudo"},
+        {"kind": "hex", "text": "4D", "scope": "selection"},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": (5, 5)},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": (5, 2)},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": (-1, 2)},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": (1, 2, 3)},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": (1, 1 << 64)},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": "1-2"},
+        {"kind": "hex", "text": "4D", "scope": "segments", "selection": (1, 2)},
+        {"kind": "hex", "text": "x" * (MAX_PATTERN_CHARS + 1)},
+        {"kind": "il", "text": "x" * (MAX_QUERY_CHARS + 1)},
+    ],
+)
+def test_invalid_queries(kwargs):
+    with pytest.raises(ParseError):
+        SearchQuery(**kwargs)
+
+
+def test_selection_queries():
+    query = SearchQuery("hex", "4D", scope="selection", selection=[0x1000, 0x1010])
+    assert query.selection == (0x1000, 0x1010)
+
+
+def test_compile():
+    assert SearchQuery("hex", "4D 5A").compile().regex_source == b"\\x4d\\x5a"
+    string = SearchQuery("string", "ab", encoding="utf16le", ignore_case=True, overlapping=True).compile()
+    assert string.overlapping and string.min_length == 4
+    with pytest.raises(ParseError):
+        SearchQuery("il", "call").compile()
+    with pytest.raises(ParseError):
+        SearchQuery("hex", "4G").compile()
+
+
+@pytest.mark.parametrize(
+    "query, label",
+    [
+        (SearchQuery("hex", "4D  5A\n?? 00"), "hex 4D 5A ?? 00"),
+        (SearchQuery("yara_hex", "{ 4D [2] 5A }"), "YARA hex { 4D [2] 5A }"),
+        (SearchQuery("regex", "MZ\\x00", ignore_case=True), "regex /MZ\\x00/i"),
+        (SearchQuery("regex", "a\nb"), "regex /a\\nb/"),
+        (SearchQuery("string", "Hi", encoding="ascii+utf16le", ignore_case=True), 'string "Hi" (ascii+utf16le, ignore case)'),
+        (SearchQuery("il", "call  eax", il_level="llil", ignore_case=True), "llil text 'call eax'"),
+        (SearchQuery("il", "x", il_level="disassembly"), "disassembly text 'x' (case-sensitive)"),
+    ],
+)
+def test_labels(query, label):
+    assert query.label() == label
+
+
+def test_label_is_truncated():
+    query = SearchQuery("string", "A" * 500)
+    assert len(query.label()) == 120 and query.label().endswith("...")
+    assert len(query.label(20)) == 20
+    assert query.label(2) == "st"
+
+
+def test_dict_round_trip():
+    queries = [
+        SearchQuery("hex", "4D 5A"),
+        SearchQuery("string", "abc", encoding="utf16be", ignore_case=True, overlapping=True, scope="data"),
+        SearchQuery("regex", "a+", scope="selection", selection=(0x10, 0x20)),
+        SearchQuery("il", "call", il_level="mlil", ignore_case=True),
+    ]
+    for query in queries:
+        data = query.to_dict()
+        assert json.loads(json.dumps(data)) == data
+        assert SearchQuery.from_dict(data) == query
+
+
+def test_from_dict_validation():
+    assert SearchQuery.from_dict({"kind": "hex", "text": "4D", "future_key": 1}) == SearchQuery("hex", "4D")
+    for bad in (
+        None,
+        [],
+        {"text": "4D"},
+        {"kind": "hex"},
+        {"kind": "hex", "text": 4},
+        {"kind": "hex", "text": "4D", "overlapping": "true"},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": "0-1"},
+        {"kind": "hex", "text": "4D", "scope": "selection", "selection": [1]},
+    ):
+        with pytest.raises(ParseError):
+            SearchQuery.from_dict(bad)
+
+
+# --------------------------------------------------------------------------
+# history
+# --------------------------------------------------------------------------
+def test_remember_moves_to_front_and_caps():
+    a, b, c = SearchQuery("hex", "01"), SearchQuery("hex", "02"), SearchQuery("hex", "03")
+    assert remember([], a) == [a]
+    assert remember([a, b], c) == [c, a, b]
+    assert remember([a, b, c], b) == [b, a, c]
+    assert remember([a, b, c], c, limit=2) == [c, a]
+    assert remember([a, b], c, limit=0) == []
+    assert remember([a, "junk", b], c) == [c, a, b]
+    assert len(remember([SearchQuery("hex", "%02X" % i) for i in range(80)], a, limit=1000)) == MAX_HISTORY
+    assert remember([a], b, limit="x") == [b, a]
+    with pytest.raises(TypeError):
+        remember([], "4D")
+
+
+def test_history_round_trip_and_format():
+    history = [SearchQuery("hex", "4D"), SearchQuery("il", "call"), SearchQuery("string", "x", encoding="utf8")]
+    text = history_to_json(history)
+    assert history_from_json(text) == history
+    assert history_from_json(text.encode("utf-8")) == history
+    assert history_to_json(history) == text  # deterministic
+    payload = json.loads(text)
+    assert payload["version"] == 1 and len(payload["queries"]) == 3
+    assert history_from_json(history_to_json([])) == []
+    with pytest.raises(TypeError):
+        history_to_json(["4D"])
+    long = [SearchQuery("hex", "%02X" % (i % 256)) for i in range(MAX_HISTORY + 10)]
+    assert len(json.loads(history_to_json(long))["queries"]) == MAX_HISTORY
+
+
+def test_history_drops_invalid_and_duplicate_entries():
+    text = dump_json({
+        "version": 1,
+        "queries": [
+            {"kind": "hex", "text": "4D"},
+            {"kind": "hex", "text": "4D"},
+            {"kind": "nope", "text": "x"},
+            "garbage",
+            {"kind": "string", "text": "a", "ignore_case": "yes"},
+            {"kind": "regex", "text": "a+"},
+        ],
+    })
+    assert history_from_json(text) == [SearchQuery("hex", "4D"), SearchQuery("regex", "a+")]
+    many = dump_json({"version": 1, "queries": [{"kind": "hex", "text": "%04X" % i} for i in range(200)]})
+    assert len(history_from_json(many)) == MAX_HISTORY
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        '{"version": 2, "queries": []}',
+        '{"version": 1}',
+        '{"version": 1, "queries": {}}',
+        '{"version": true, "queries": []}',
+        b"\xff\xfe",
+        None,
+        12,
+        "[" * 100000,
+        '{"version": 1, "queries": [1e400, NaN]}',
+        '{"version": 1, "queries": [%s]}' % ("9" * (MAX_JSON_INT_DIGITS + 1)),
+    ],
+)
+def test_invalid_history_documents(text):
+    with pytest.raises(ParseError):
+        history_from_json(text)
+
+
+def test_size_limit(monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_STORED_JSON", 64)
+    with pytest.raises(ParseError):
+        load_json("[" + "1," * 40 + "1]")
+    with pytest.raises(ParseError):
+        load_json(b"[" + b"1," * 40 + b"1]")
+    assert MAX_STORED_JSON == 1 << 22
+
+
+def test_load_json_accepts_ordinary_values():
+    assert load_json('{"a": [1, -2, 3.5, "x", null, true]}') == {"a": [1, -2, 3.5, "x", None, True]}
+    assert load_json(bytearray(b"[1]")) == [1]
+    assert load_json("-" + "9" * MAX_JSON_INT_DIGITS) == -int("9" * MAX_JSON_INT_DIGITS)
+
+
+# --------------------------------------------------------------------------
+# highlight records
+# --------------------------------------------------------------------------
+def test_highlight_round_trip():
+    records = [(0x401000, 0x401010), (0x401000, 0x401004), (0x402000, 0x402000), (0x401000, 0x401004)]
+    text = highlights_to_json(records)
+    assert highlights_from_json(text) == [(0x401000, 0x401004), (0x401000, 0x401010), (0x402000, 0x402000)]
+    assert highlights_to_json(reversed(records)) == text
+    assert highlights_from_json(highlights_to_json([])) == []
+    assert highlights_from_json(highlights_to_json([[1, 2]])) == [(1, 2)]
+
+
+def test_highlight_serialization_validation():
+    for bad in ([(1,)], ["ab"], [(1, -2)], [(True, 2)], [(1, 1 << 64)], [(1.5, 2)]):
+        with pytest.raises((TypeError, ValueError)):
+            highlights_to_json(bad)
+
+
+def test_highlight_parsing_drops_malformed_entries():
+    text = dump_json({"version": 1, "highlights": [[1, 2], [3], "x", [4, -5], [True, 1], [6, 7], [6, 7], [1 << 64, 1]]})
+    assert highlights_from_json(text) == [(1, 2), (6, 7)]
+    for bad in ("{}", '{"version": 1}', '{"version": 1, "highlights": 5}', "[]", "x"):
+        with pytest.raises(ParseError):
+            highlights_from_json(bad)
+
+
+def test_highlight_count_is_capped(monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_HIGHLIGHTS", 5)
+    text = dump_json({"version": 1, "highlights": [[i, i] for i in range(20)]})
+    assert len(highlights_from_json(text)) == 5
+    assert len(json.loads(highlights_to_json((i, i) for i in range(20)))["highlights"]) == 5
+    assert MAX_HIGHLIGHTS == 100_000
