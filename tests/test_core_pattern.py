@@ -1,9 +1,10 @@
 """Pattern parsing and compilation.
 
-YARA known-answer vectors are the examples of the YARA documentation
-("Writing YARA rules" > "Hexadecimal strings", yara.readthedocs.io); the
-UTF-8 vectors are the examples of RFC 3629 section 7, and the UTF-16
-surrogate vectors follow RFC 2781 section 2.1.
+Every known-answer vector here was written for these tests.  The YARA hex
+strings exercise each construct of the public hex-string syntax (wildcards,
+nibbles, jumps, alternatives, ``~``) with byte values of our own; the
+UTF-8 and UTF-16 vectors were worked out by hand from the code points with
+the encoding rules of RFC 3629 and RFC 2781 section 2.1.
 """
 
 from __future__ import annotations
@@ -171,31 +172,31 @@ def test_hex_pattern_metadata():
 # --------------------------------------------------------------------------
 # YARA hex strings
 # --------------------------------------------------------------------------
-def test_yara_docs_wildcard_example():
-    pattern = compile_pattern("{ E2 34 ?? C8 A? FB }", "yara_hex")
-    assert pattern.elements == (B(0xE2), B(0x34), ANY, B(0xC8), B(0xA0, 0xF0), B(0xFB))
-    assert offsets(pattern, bytes.fromhex("00 E2 34 99 C8 A7 FB 00 E2 34 00 C8 B7 FB")) == [1]
+def test_yara_wildcard_example():
+    pattern = compile_pattern("{ 3C 91 ?? 7E B? 0D }", "yara_hex")
+    assert pattern.elements == (B(0x3C), B(0x91), ANY, B(0x7E), B(0xB0, 0xF0), B(0x0D))
+    assert offsets(pattern, bytes.fromhex("00 3C 91 99 7E B7 0D 00 3C 91 00 7E C7 0D")) == [1]
 
 
-def test_yara_docs_jump_example():
-    pattern = compile_pattern("{ F4 23 [4-6] 62 B4 }", "yara_hex")
-    assert pattern.elements == (B(0xF4), B(0x23), Jump(4, 6), B(0x62), B(0xB4))
+def test_yara_jump_example():
+    pattern = compile_pattern("{ 6A 1F [4-6] 8E 03 }", "yara_hex")
+    assert pattern.elements == (B(0x6A), B(0x1F), Jump(4, 6), B(0x8E), B(0x03))
     assert (pattern.min_length, pattern.max_length) == (8, 10)
     for gap, found in ((3, False), (4, True), (5, True), (6, True), (7, False)):
-        data = bytes.fromhex("F4 23") + b"\x11" * gap + bytes.fromhex("62 B4")
+        data = bytes.fromhex("6A 1F") + b"\x11" * gap + bytes.fromhex("8E 03")
         assert bool(pattern.find_all(data)) is found, gap
 
 
-@pytest.mark.parametrize("text", ["FE 39 45 [0-8] 89 00", "FE 39 45 [23-45] 89 00", "FE 39 45 [1000-2000] 89 00",
-                                  "FE 39 45 [6] 89 00", "FE 39 45 [10-] 89 00", "FE 39 45 [-] 89 00"])
-def test_yara_docs_valid_jumps(text):
+@pytest.mark.parametrize("text", ["5C 0B 27 [0-8] D1 44", "5C 0B 27 [23-45] D1 44", "5C 0B 27 [1000-2000] D1 44",
+                                  "5C 0B 27 [6] D1 44", "5C 0B 27 [10-] D1 44", "5C 0B 27 [-] D1 44"])
+def test_yara_valid_jumps(text):
     pattern = compile_pattern(text, "yara_hex")
     assert isinstance(pattern.elements[3], Jump)
 
 
-def test_yara_docs_invalid_jump_range():
+def test_yara_invalid_jump_range():
     with pytest.raises(ParseError) as info:
-        compile_pattern("FE 39 45 [10-7] 89 00", "yara_hex")
+        compile_pattern("5C 0B 27 [10-7] D1 44", "yara_hex")
     assert "invalid jump range" in str(info.value) and info.value.position == 9
 
 
@@ -220,12 +221,12 @@ def test_yara_jumps_are_non_greedy():
     assert [(m.offset, m.length) for m in pattern.find_all(data)] == [(0, 3), (3, 3)]
 
 
-def test_yara_docs_alternation_examples():
-    pattern = compile_pattern("{ F4 23 ( 62 B4 | 56 ) 45 }", "yara_hex")
-    assert pattern.elements[2] == Alternation(((B(0x62), B(0xB4)), (B(0x56),)))
-    assert offsets(pattern, bytes.fromhex("F4 23 62 B4 45 F4 23 56 45 F4 23 57 45")) == [0, 5]
-    three = compile_pattern("{ F4 23 ( 62 B4 | 56 | 45 ?? 67 ) 45 }", "yara_hex")
-    data = bytes.fromhex("F4 23 45 00 67 45 F4 23 45 00 68 45")
+def test_yara_alternation_examples():
+    pattern = compile_pattern("{ 6A 1F ( 8E 03 | C5 ) 72 }", "yara_hex")
+    assert pattern.elements[2] == Alternation(((B(0x8E), B(0x03)), (B(0xC5),)))
+    assert offsets(pattern, bytes.fromhex("6A 1F 8E 03 72 6A 1F C5 72 6A 1F C6 72")) == [0, 5]
+    three = compile_pattern("{ 6A 1F ( 8E 03 | C5 | 72 ?? 2B ) 72 }", "yara_hex")
+    data = bytes.fromhex("6A 1F 72 00 2B 72 6A 1F 72 00 2C 72")
     assert offsets(three, data) == [0]
 
 
@@ -254,13 +255,13 @@ def test_yara_jumps_inside_alternations():
 
 
 def test_yara_not_operator():
-    """YARA 4.3 docs: ``~00`` matches any byte except 00, ``~?0`` negates a nibble."""
-    pattern = compile_pattern("{ F4 23 ~00 62 B4 }", "yara_hex")
+    """The ``~`` operator of YARA 4.3 and later: ``~00`` matches any byte except 00, ``~?0`` negates a nibble."""
+    pattern = compile_pattern("{ 6A 1F ~00 8E 03 }", "yara_hex")
     assert pattern.elements[2] == B(0x00, 0xFF, True)
-    assert offsets(pattern, bytes.fromhex("F4 23 00 62 B4 F4 23 01 62 B4")) == [5]
+    assert offsets(pattern, bytes.fromhex("6A 1F 00 8E 03 6A 1F 01 8E 03")) == [5]
     assert compile_pattern("~00", "yara_hex").regex_source == b"[^\\x00]"
-    nibble = compile_pattern("{ F4 23 ~?0 62 B4 }", "yara_hex")
-    assert offsets(nibble, bytes.fromhex("F4 23 10 62 B4 F4 23 11 62 B4")) == [5]
+    nibble = compile_pattern("{ 6A 1F ~?0 8E 03 }", "yara_hex")
+    assert offsets(nibble, bytes.fromhex("6A 1F 10 8E 03 6A 1F 11 8E 03")) == [5]
     assert compile_pattern("~4?", "yara_hex").regex_source == b"[^\\x40-\\x4f]"
 
 
@@ -347,9 +348,9 @@ def test_span_limit():
     "text",
     [
         "4D 5A ?? 00",
-        "{ E2 34 ?? C8 A? FB }",
-        "F4 23 [4-6] 62 B4",
-        "F4 23 ( 62 B4 | 56 | 45 ?? 67 ) 45",
+        "{ 3C 91 ?? 7E B? 0D }",
+        "6A 1F [4-6] 8E 03",
+        "6A 1F ( 8E 03 | C5 | 72 ?? 2B ) 72",
         "01 ( 02 ( 03 | ~04 ) [1-3] 05 | ?6 ) [-] 07 [9-] 08 [0-0] 09 [12] 0A",
         "~00 ~?1 ~2?",
     ],
@@ -395,9 +396,9 @@ def test_string_encodings_known_answers():
 @pytest.mark.parametrize(
     "text, encoded",
     [
-        ("A\u2262\u0391.", "41 E2 89 A2 CE 91 2E"),  # RFC 3629 section 7
-        ("\ud55c\uad6d\uc5b4", "ED 95 9C EA B5 AD EC 96 B4"),  # RFC 3629 section 7
-        ("\u65e5\u672c\u8a9e", "E6 97 A5 E6 9C AC E8 AA 9E"),  # RFC 3629 section 7
+        ("A\xe9\u0416.", "41 C3 A9 D0 96 2E"),  # one- and two-byte sequences
+        ("\u3042\u30a2\u4e2d", "E3 81 82 E3 82 A2 E4 B8 AD"),  # three-byte sequences
+        ("\U00012345z", "F0 92 8D 85 7A"),  # a four-byte sequence
     ],
 )
 def test_utf8_known_answers(text, encoded):
@@ -409,7 +410,7 @@ def test_utf8_known_answers(text, encoded):
 
 @pytest.mark.parametrize(
     "char, be",
-    [("\U00010000", "D8 00 DC 00"), ("\U0010FFFF", "DB FF DF FF"), ("\U0001D11E", "D8 34 DD 1E")],
+    [("\U00010000", "D8 00 DC 00"), ("\U0010FFFF", "DB FF DF FF"), ("\U00012345", "D8 08 DF 45")],
 )
 def test_utf16_surrogate_pairs(char, be):
     big = bytes.fromhex(be)

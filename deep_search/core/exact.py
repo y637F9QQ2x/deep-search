@@ -128,13 +128,15 @@ class ExactPlan:
     positions; each window computes the viability over the window plus the
     maximum length and keeps the choice arrays for the walks.  The window
     shrinks as the number of choices grows, so the arrays stay near
-    WINDOW_MEMORY bytes (a pattern that would need more than MAX_MEMORY
+    WINDOW_MEMORY bytes, but it covers at least the maximum length while the
+    arrays fit MAX_MEMORY (a pattern that would need more than MAX_MEMORY
     even with the smallest window is rejected).
 
     A pattern with unbounded top-level jumps (``[-]``, ``[N-]``) is split at
     them into stretches.  The backward pass over the buffer keeps only the
     viability after each unbounded jump; the walk recomputes the choice
-    arrays of a stretch over the bytes that stretch can span.
+    arrays of a stretch over the bytes that stretch can span.  A buffer for
+    which those kept arrays would exceed MAX_MEMORY is rejected.
     """
 
     def __init__(self, elements: Sequence[Element]) -> None:
@@ -175,7 +177,10 @@ class ExactPlan:
         if (self.slots + 1) * (self.max_length + MIN_WINDOW + 1) > MAX_MEMORY:
             raise ParseError("the pattern is too long and has too many choices to be matched exactly "
                              "(%d choices over up to %d bytes)" % (self.slots, self.max_length))
-        self.window = max(MIN_WINDOW, WINDOW_MEMORY // (self.slots + 1) - self.max_length)
+        # Near WINDOW_MEMORY of arrays per window; for a long pattern the window still reaches its maximum
+        # length while the arrays and the cached masks fit MAX_MEMORY, so a buffer is not read again and again.
+        self.window = max(MIN_WINDOW, WINDOW_MEMORY // (self.slots + 1) - self.max_length,
+                          min(self.max_length, MAX_MEMORY // (self.slots + 1 + MASK_CACHE) - self.max_length))
 
     # -- compilation ---------------------------------------------------------
     def _slot(self) -> int:
@@ -246,10 +251,16 @@ class ExactPlan:
 
     def _open_matches(self, data: bytes, start: int, stop: int, overlapping: bool,
                       poller: "_Poller") -> Iterator[Tuple[int, int]]:
+        count = len(self.stretches)
+        size = max(0, len(data) - start)
+        if (count - 1) * (size + 1) > MAX_MEMORY:
+            # one array of the region's size is kept after every unbounded jump
+            raise ParseError("the pattern has too many unbounded jumps for the reach setting (%d jumps over %d bytes "
+                             "at once); lower deep_search.unboundedOverlapKiB or use fewer [-] jumps"
+                             % (count - 1, size))
         region = data[start:]
         run = _Run(region, poller, False)
         viable = run.everywhere()
-        count = len(self.stretches)
         after: List[bytes] = [b""] * count
         lasts = [-1] * count
         for index in range(count - 1, -1, -1):
@@ -406,19 +417,23 @@ class _Run:
                     self.arrays[node[3]] = self.array(viable)
                 viable = self.jump(viable, node[1], node[2])
             else:
-                options = [self.viable(option, viable) for option in node[1]]
-                if self.store:
-                    for first, count, slot in node[2]:
-                        choice = 0
-                        for index in range(first + count - 1, first - 1, -1):
-                            option = options[index]
-                            if option:
+                # One alternative's set at a time, folded into the choice array of its group and the union, so
+                # only a few buffer-sized sets are alive however many alternatives there are.  Each set depends
+                # only on its alternative and on ``viable``, and the groups are disjoint, so the arrays and the
+                # union are the same as when every set is computed first.
+                union = 0
+                for first, count, slot in node[2]:
+                    choice = 0
+                    for index in range(first + count - 1, first - 1, -1):
+                        option = self.viable(node[1][index], viable)
+                        if option:
+                            union |= option
+                            if self.store:
                                 self._work()
                                 choice = (choice & ~(option * 0xFF)) | (option * (index - first + 1))
+                    if self.store:
                         self.arrays[slot] = self.array(choice)
-                viable = 0
-                for option in options:
-                    viable |= option
+                viable = union
         return viable
 
     def jump(self, viable: int, low: int, high: Optional[int]) -> int:

@@ -24,3 +24,7 @@ class ParseError(DeepSearchError, ValueError):
         else:
             text = "%s (at offset %d)" % (message, position)
         super().__init__(text)
+
+
+class NewerFormatError(ParseError):
+    """A stored document was written by a newer version of Deep Search (it must be kept, not overwritten)."""

@@ -5,27 +5,40 @@ Pseudo C text search for Binary Ninja. Every search runs in a cancellable backgr
 ends in a report whose addresses you can click; matches can also be tagged, highlighted and
 saved as CSV or JSON.
 
+Deep Search is a small helper that sits next to Binary Ninja's own Find, which already covers
+many of these searches; it adds a few forms and conveniences around them, using notations that
+other projects created (see [Prior art](#prior-art)).
+
+## Installation
+
+Install it with the Extension Manager (**Plugins > Manage Extensions**), or copy or clone this
+directory into the Binary Ninja user plugins folder and restart Binary Ninja. There are no
+dependencies beyond Binary Ninja's Python 3 (3.10 or newer).
+
 ## Commands
 
 All commands are in the **Plugins > Deep Search** menu.
 
 | Command | What it does |
 |---|---|
-| Hex Pattern... | Search for hex bytes with `??`, nibble and bit wildcards. |
-| YARA Hex String... | Search for a YARA hex string (jumps, alternations, `~` negation, comments). |
-| Regular Expression... | Search the bytes with a Python regular expression. |
-| Text String... | Search for text in one or more encodings, optionally ignoring case, XOR- or base64-encoded. |
-| Integer Value... | Search for an integer or pointer stored as 1, 2, 4 or 8 bytes, little or big endian. |
-| IL Text... | Search the disassembly, LLIL, MLIL, HLIL, Pseudo C or SSA text of all functions or of the current function. |
-| Search Within Selection... | Pick a pattern type, then search only inside the selected address range. |
-| Find Selected Bytes... | Open the hex form filled with the selected bytes (relocated bytes become `??`) to find them elsewhere. |
-| IL Text in Selection... | IL text search limited to the functions that overlap the selection. |
-| Find Next Match | Go to the nearest match of the most recent byte search after the cursor. |
-| Find Previous Match | Go to the nearest match of the most recent byte search before the cursor. |
-| Repeat Last Search | Run the most recent search of this database again (with the same scope or selection). |
-| Search History... | Pick a remembered search and run it again, change it first, remove it, or clear the history. |
-| Save Last Results... | Save every result of the most recent search (not only the rows the report shows) as CSV or JSON. |
-| Clear Tags and Highlights... | Remove the plugin's tags (all of them, or only those of one search) and its highlights, after asking. |
+| Plugins > Deep Search > Hex Pattern... | Search for hex bytes with `??`, nibble and bit wildcards. |
+| Plugins > Deep Search > YARA Hex String... | Search for a YARA hex string (jumps, alternations, `~` negation, comments). |
+| Plugins > Deep Search > Regular Expression... | Search the bytes with a Python regular expression. |
+| Plugins > Deep Search > Text String... | Search for text in one or more encodings, optionally ignoring case, XOR- or base64-encoded. |
+| Plugins > Deep Search > Integer Value... | Search for an integer or pointer stored as 1, 2, 4 or 8 bytes, little or big endian. |
+| Plugins > Deep Search > IL Text... | Search the disassembly, LLIL, MLIL, HLIL, Pseudo C or SSA text of all functions or of the current function. |
+| Plugins > Deep Search > Search Within Selection... | Pick a pattern type, then search only inside the selected address range. |
+| Plugins > Deep Search > Find Selected Bytes... | Open the hex form filled with the selected bytes (relocated bytes become `??`) to find them elsewhere. |
+| Plugins > Deep Search > IL Text in Selection... | IL text search limited to the functions that overlap the selection. |
+| Plugins > Deep Search > Find Next Match | Go to the nearest match of the most recent byte search after the cursor. |
+| Plugins > Deep Search > Find Previous Match | Go to the nearest match of the most recent byte search before the cursor. |
+| Plugins > Deep Search > Repeat Last Search | Run the most recent search of this database again (with the same scope or selection). |
+| Plugins > Deep Search > Search History... | Pick a remembered search and run it again, change it first, remove it, or clear the history. |
+| Plugins > Deep Search > Save Last Results... | Save every result of the most recent search (not only the rows the report shows) as CSV or JSON. |
+| Plugins > Deep Search > Clear Tags and Highlights... | Remove the plugin's tags (all of them, or only those of one search) and its highlights, after asking. |
+
+*Repeat Last Search*, *Find Next Match*, *Find Previous Match* and the forms start from the most
+recent search of this session, and from the stored history when nothing ran in this session yet.
 
 The byte search forms ask where to search:
 
@@ -46,7 +59,9 @@ lies in a segment. The report counts the bytes that were skipped because no segm
 apart from bytes that could not be read. The forms also offer *Report overlapping matches* and
 *Save results to (optional)*. An invalid pattern is reported with the problem marked in the
 pattern (`At character 7: 4D 5A >>G0 00`), and the form opens again with what you typed;
-press *Cancel* to give up.
+press *Cancel* to give up. For a text string the form checks the encodings, the XOR keys and
+the total size of its forms without building them; the text is compiled once, in the search's
+background task.
 
 ## Pattern syntax
 
@@ -72,7 +87,7 @@ The syntax of YARA hex strings, with or without the surrounding braces:
 
 * plain hex bytes with `??` and nibble wildcards (`4?`, `?D`),
 * jumps: `[6]` (exactly 6 bytes), `[4-6]`, `[10-]` (10 or more), `[-]` (any number),
-* alternations: `( 62 B4 | 56 | 45 ?? 67 )`, which may be nested (up to 32 levels),
+* alternations: `( 50 45 | 4E 45 | 4C ?? 01 )`, which may be nested (up to 32 levels),
 * negation: `~00` (any byte but 00), `~4?`, `~?0`,
 * comments: `// to the end of the line` and `/* ... */`.
 
@@ -187,32 +202,46 @@ because they are too large), which have little or no text until you analyze them
   containing data variable or symbol, and the sections), the first 16 bytes and their ASCII
   form; when they apply, the file offset (raw file searches), the variant (XOR key, encoding,
   base64 form, byte order), the capture groups of a regex, and up to three code or data
-  references to the match (setting `deepSearch.findReferences`). IL reports list the address,
+  references to the match (setting `deep_search.findReferences`). IL reports list the address,
   the function (a link to its start) and the line. A report shows the first 2000 results;
   *Save Last Results...* saves all of them. Names and text from the binary are escaped, so they
   cannot inject Markdown or HTML.
-* **Tags** - with `deepSearch.tagResults` on, every match gets a `Deep Search` tag (an address
+* **Tags** - with `deep_search.tagResults` on, every match gets a `Deep Search` tag (an address
   tag of the containing function, otherwise a data tag) whose text names the search. The same
   tag is not added twice to one address; the report says how many matches were already tagged.
-* **Highlights** - with `deepSearch.highlightInstructions` on, the instructions containing the
-  matches are highlighted cyan. *Clear Tags and Highlights...* resets only highlights that are
-  still cyan, so instructions you re-colored are left alone.
+* **Highlights** - with `deep_search.highlightInstructions` on, the instructions containing the
+  matches are highlighted cyan. Instructions that already have a highlight (your own color, or
+  one set by an earlier search) are left unchanged. *Clear Tags and Highlights...* resets only
+  highlights that are still cyan, so instructions you re-colored are left alone.
+* **Cancelling** - a search that is cancelled adds no tags or highlights (the report says so),
+  and cancelling while the matches are being tagged or highlighted stops there; what was added
+  until then stays.
 * **Clearing** - *Clear Tags and Highlights...* offers to remove everything or only the tags of
-  one search, says how many tags and highlights that is, asks for confirmation, and reports
-  what it removed. Tags are removed as one undo step.
+  one search (including function tags of the `Deep Search` type), says how many tags and
+  highlights that is, asks for confirmation, then removes them in a background task that can be
+  cancelled, and reports what it removed and how many tags could not be removed. Tags are
+  removed as one undo step; after a cancel, the highlights not reached yet stay recorded for the
+  next clear.
 * **Undo** - tags and highlights of one search are applied as a single undo step.
-* **Saving** - a file name in *Save results to* (or *Save Last Results...*) writes all results
-  as JSON when the name ends in `.json`, otherwise as CSV. CSV cells that a spreadsheet would
-  run as a formula (starting with `=`, `+`, `-` or `@`) are prefixed with `'`. Each match
-  carries up to 4096 of its bytes (`complete` tells whether that is all of them). JSON exports
+* **Saving** - a file name in *Save results to* (or *Save Last Results...*, which writes the
+  file in a background task) writes all results as JSON when the name ends in `.json`,
+  otherwise as CSV. CSV cells that a spreadsheet would run as a formula (starting with `=`, `+`,
+  `-` or `@`) are prefixed with `'`. Each match carries up to 4096 of its bytes (`complete`
+  tells whether that is all of them); after 256 MiB of match bytes in one search, further
+  matches carry only their first 64 bytes, and the report says so. JSON exports
   also contain the search itself (`query`, the same fields the history stores, so it can be run
   again) and what was covered (`scan`: ranges, bytes scanned, unreadable spans, unmapped gaps,
   whether the search was exact, truncated or cancelled; for IL searches, `search` with the
   function and line counts).
-* **History** - the last searches (default 20) are stored in the database metadata
-  (`deep_search.history`); a selection search remembers its range. The history list shows the
+* **History** - the last searches (default 20) are stored in the database metadata, together
+  with the list of instructions Deep Search highlighted, as one versioned document
+  (`deep_search.state`); a selection search remembers its range. The history list shows the
   scope of each search (`hex 4D 5A in executable segments [overlapping]`), so similar entries
-  can be told apart. Removing an entry or clearing the history confirms what was done.
+  can be told apart. Removing an entry or clearing the history confirms what was done. The
+  separate history and highlight lists of earlier versions (`deep_search.history`,
+  `deep_search.highlights`) are read as well and moved into `deep_search.state` the next time
+  it is written, so they carry over on upgrade. State written by a newer version of Deep
+  Search is left unchanged (the log says so once) instead of being replaced.
 * **Find Next / Find Previous** - repeat the most recent byte search from the cursor and move
   the view to the nearest match that starts after (or before) it; every start position counts,
   as with *Report overlapping matches*. Past the last match they wrap around to the first one
@@ -221,28 +250,40 @@ because they are too large), which have little or no text until you analyze them
 
 ## Settings
 
-| Setting | Default | Description |
-|---|---|---|
-| `deepSearch.maxResults` | 10000 | A search stops after this many matches (1 to 1000000). |
-| `deepSearch.tagResults` | true | Tag every match with a `Deep Search` tag; this is the switch for tagging. |
-| `deepSearch.maxTags` | 1000 | Only the first matches of a search get tags (1 to 100000). |
-| `deepSearch.highlightInstructions` | false | Highlight the instructions that contain a match. |
-| `deepSearch.findReferences` | true | Show up to three code and data references to each byte match. |
-| `deepSearch.unboundedOverlapKiB` | 64 | How far (KiB) a match of a pattern without a maximum length may reach past the 1 MiB block it starts in. |
-| `deepSearch.historySize` | 20 | Searches remembered per database (0 to 50; 0 turns the history off). |
+The settings are in the **Deep Search** group of Binary Ninja's settings.
+
+| Setting | Title | Default | Description |
+|---|---|---|---|
+| `deep_search.maxResults` | Maximum results | 10000 | A search stops after this many matches (1 to 1000000). |
+| `deep_search.tagResults` | Tag results | true | Tag every match with a `Deep Search` tag; this is the switch for tagging. |
+| `deep_search.maxTags` | Maximum tags per search | 1000 | Only the first matches of a search get tags (1 to 100000). |
+| `deep_search.highlightInstructions` | Highlight matching instructions | false | Highlight the instructions that contain a match. |
+| `deep_search.findReferences` | Show references to matches | true | Show up to three code and data references to each byte match. |
+| `deep_search.unboundedOverlapKiB` | Reach of open-ended patterns (KiB) | 64 | How far (KiB) a match of a pattern without a maximum length may reach past the block it starts in (blocks of 1 MiB, or of this reach when that is larger). |
+| `deep_search.historySize` | Search history size | 20 | Searches remembered per database (0 to 50; 0 turns the history off). |
+
+Earlier versions named these settings `deepSearch.*` (for example `deepSearch.maxResults`). Each
+setting lists its old name as an alias, Binary Ninja's way of renaming a setting, so a value set
+under the old name is still used and Binary Ninja moves it to the new name.
 
 ## How byte searches work
 
 The selected ranges (adjacent ranges are merged, so a match may cross from one segment into
-the next) are read in 1 MiB blocks. Each read extends past the block by the pattern's maximum
-match length, and a match is reported by the block it starts in. For patterns with a maximum
-length the result is therefore exactly that of searching each range as one buffer, whatever
-the block size.
+the next) are read in blocks of 1 MiB, or of the reach or longest match when that is larger.
+Each read extends past the block by the pattern's maximum match length, and a match is
+reported by the block it starts in. For patterns with a maximum length the result is therefore
+exactly that of searching each range as one buffer, whatever the block size.
 
-Limits worth knowing:
+## Limitations
 
+* Deep Search reads YARA hex strings and a few text-string options (`xor` keys, `base64`,
+  `base64wide`, ignore case, wide encodings); it does not read YARA rules, conditions, YARA
+  regular expressions, custom base64 alphabets or the other string modifiers such as
+  `fullword`. Use YARA itself (see [Prior art](#prior-art)) to scan with rules.
+* Text strings are searched as typed, XOR-encoded with one byte or base64-encoded; rotated,
+  shifted, added or multi-byte XOR encodings are not tried.
 * Patterns without a maximum length (`[-]`, `[N-]`, regex `*`, `+`, `{n,}`) only find a match
-  that ends within `deepSearch.unboundedOverlapKiB` after the block it starts in; the report
+  that ends within `deep_search.unboundedOverlapKiB` after the block it starts in; the report
   says so.
 * Regex assertions see a limited distance across a block boundary: lookbehind 1 KiB before the
   block, lookahead 1 KiB past the longest possible match; for patterns without a maximum length,
@@ -260,10 +301,12 @@ Limits worth knowing:
   few bytes between unreadable ones can be missed there. The report gives the number of bytes
   that could not be read.
 * Hex, YARA, text and value patterns take time linear in the data, and cancelling takes effect
-  within a fraction of a second: between blocks, between windows of 64 KiB of start positions,
-  and inside the bit-set matching. A regular expression with a maximum length (`{8,256}`, no
-  `*`, `+` or `{n,}`) and without `$`, `\Z` or lookahead is also searched in 64 KiB windows,
-  so cancelling stops it there.
+  within a fraction of a second: between blocks, between windows of start positions (64 KiB of
+  them, or as many as the longest match when that is longer), and inside the bit-set matching.
+  A regular expression with a maximum length (`{8,256}`, no `*`, `+` or `{n,}`) and without
+  `$`, `\Z` or lookahead is also searched in such windows, so cancelling stops it there; a
+  bounded repeat of alternatives that overlap, such as `(a|aa){1,40}`, can still backtrack for
+  a very long time inside one window.
 * Any other regular expression is searched with one call of Python's regex engine per block,
   and a cancel only takes effect when that call returns a match or the end of the block. An
   unbounded repeat followed by more pattern is the usual slow case: for
@@ -276,25 +319,69 @@ Limits worth knowing:
   start.
 * Searching every XOR key tries up to 255 forms of the text at every offset, which is
   noticeably slower than a plain search.
+* A search history or highlight list written by a newer version of Deep Search is not used
+  and not changed; while it is stored, searches add no highlights (they could not be recorded
+  for *Clear Tags and Highlights...*), and the report says so.
 
-## Installation
+## Prior art
 
-Install it with the Extension Manager (**Plugins > Manage Extensions**), or copy or clone this
-directory into the Binary Ninja user plugins folder and restart Binary Ninja. There are no
-dependencies beyond Binary Ninja's Python 3 (3.10 or newer).
+Deep Search is a modest, independent helper. Its notations and ideas were created and shared by
+the projects below, and much of what it does they already do well; we are grateful to their
+authors, and if one of them already fits your task, please use it.
+
+- **Binary Ninja's Find** by Vector35 (part of Binary Ninja): the Find dialog and sidebar search
+  hex bytes, raw and escaped text, constants and the text of the current view (disassembly, IL
+  or Pseudo C), and its Advanced Binary Search takes regular expressions and wildcard hex
+  strings. It is the place to start; Deep Search adds a few forms around it.
+- **[YARA](https://github.com/VirusTotal/yara)** by VirusTotal (BSD-3-Clause): the hex-string
+  syntax Deep Search reads (`??` and nibble wildcards, jumps, alternatives, the `~` operator)
+  is YARA's, and its `xor`, `base64` and `base64wide` text forms follow YARA's string modifiers
+  of those names, as described in YARA's documentation,
+  [Writing YARA rules](https://yara.readthedocs.io/en/stable/writingrules.html).
+- **[XORSearch](https://blog.didierstevens.com/programs/xorsearch/)** by Didier Stevens (public
+  domain): searches a file for a string encoded with every single-byte XOR key, and also with
+  ROL, ROT, SHIFT and ADD encodings.
+- **[binaryninja-yara](https://github.com/starfleetcadet75/binaryninja-yara)** by
+  starfleetcadet75 (MIT): scans a Binary Ninja view with YARA rules and tags the matches.
+- **[binja_native_sigscan](https://github.com/rikodot/binja_native_sigscan)** by rikodot (MIT)
+  and **[binja_coolsigmaker](https://github.com/unknowntrojan/binja_coolsigmaker)** by
+  unknowntrojan (AGPL-3.0): create byte signatures in Binary Ninja and search for them.
+- **[IDA Pro SigMaker](https://github.com/A200K/IDA-Pro-SigMaker)** by A200K (MIT): its IDA
+  style (`E8 ? ? ? ?`), x64dbg style (`E8 ?? ?? ?? ??`) and byte-string-plus-mask style
+  (`\xE8\x00\x00\x00\x00 x????`) signatures, conventions of IDA Pro (Hex-Rays) and x64dbg
+  users, are the notations the hex form accepts as well.
+- Matching with bit sets over a buffer is related to the bit-parallel string matching that goes
+  back to the Shift-Or algorithm of Ricardo Baeza-Yates and Gaston Gonnet ("A New Approach to
+  Text Searching", Communications of the ACM, 1992).
+
+No code from these projects is used; this implementation follows the public YARA documentation
+for the hex-string syntax and the `xor` and `base64` text forms, and uses Python's standard
+library for regular expressions, text encodings and base64. Deep Search is not affiliated with
+or endorsed by Vector35, VirusTotal, Didier Stevens, Hex-Rays, the x64dbg project or the
+authors of the plugins named above.
 
 ## Development
 
 ```
-python -m pytest
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
+Opt-in environment variables:
+
+| Variable | Effect |
+|---|---|
+| `BN_PYTHON_DIR` | The `python` directory of a Binary Ninja installation for `tests/test_api_conformance.py`; without it the usual installation folders are tried, and the test is skipped when none is found. |
+
 The search engine in `deep_search/core` is pure Python (standard library only) and is tested
-directly: known-answer vectors from the YARA documentation and RFC 3629, a brute-force
+directly: known-answer vectors written for each construct of the YARA hex-string syntax and for
+UTF-8 and UTF-16 (worked out by hand with the rules of RFC 3629 and RFC 2781), a brute-force
 reference matcher, checks that the part-by-part jump matching and the bit-set matching report
 exactly what the backtracking regex reports (with time budgets for the patterns that make the
 regex quadratic or exponential), seeded fuzzing of every parser, round trips of every stored
-format, and a check that chunked scanning equals a whole-buffer search.
+format, and a check that chunked scanning equals a whole-buffer search. The tests generate all
+their data; no third-party files are bundled.
 `deep_search/bn_adapter.py` and `deep_search/plugin.py` are tested against the stand-in API in
 `tests/fake_binaryninja`; `tests/test_api_conformance.py` compares the API they use, and the
 stand-in, with a local Binary Ninja installation when one is found (set `BN_PYTHON_DIR` to
@@ -302,4 +389,9 @@ point at one).
 
 ## License
 
-MIT - see [LICENSE](LICENSE). Copyright (c) 2026 Kazuma Matsumoto.
+Deep Search contains no code or data from other projects, apart from
+`.github/workflows/release.yml`, the release workflow of Vector35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), which that repository
+offers for plugin repositories to copy and which is kept here unchanged.
+
+MIT, see [LICENSE](LICENSE).

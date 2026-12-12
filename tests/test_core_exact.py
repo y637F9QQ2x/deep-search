@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import time
+import tracemalloc
 
 import pytest
 
@@ -13,7 +14,7 @@ from deep_search.core.elements import Alternation, ByteMatch, Jump, format_eleme
 from deep_search.core.errors import ParseError
 from deep_search.core.exact import ExactPlan, backtrack_bound, element_count, has_nested_variable_jump
 from deep_search.core.pattern import compile_pattern, pattern_from_elements
-from deep_search.core.scanner import scan
+from deep_search.core.scanner import MAX_OVERLAP, scan
 
 B = ByteMatch
 
@@ -26,6 +27,26 @@ def regex_spans(pattern, data, start=0, stop=None):
     """What the backtracking regex reports: the reference every engine must reproduce exactly."""
     stop = len(data) if stop is None else stop
     return [(begin, end) for begin, end, _groups in pattern._regex_matches(data, start, stop, None)]
+
+
+def traced_peak(function):
+    """``(peak bytes allocated while function() ran, its result or the ParseError it raised)``."""
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        try:
+            result = function()
+        except ParseError as exc:
+            result = exc
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if started:
+            tracemalloc.stop()
+    return peak, result
 
 
 def random_byte(rng):
@@ -318,6 +339,61 @@ def test_the_window_shrinks_with_the_number_of_choices():
     many = ExactPlan(tuple(Alternation(((B(1), Jump(0, 2), B(2)), (B(3),))) for _ in range(400)))
     assert many.slots == 800 and few.slots == 2
     assert many.window < few.window and many.window >= exact.MIN_WINDOW
+
+
+def test_many_alternatives_keep_only_a_few_sets_alive():
+    # the backward pass kept one buffer-sized set per alternative (about 500 MiB here, 5 GiB for 5400 of them)
+    text = "( 01 [0-1] 02 | " + " | ".join(["03"] * 2000) + " )"
+    pattern = compile_pattern(text, "yara_hex")
+    assert pattern.engine == "exact" and pattern.plan.window >= 256 * 1024
+    data = b"\x03" * (256 * 1024)
+    peak, first = traced_peak(lambda: next(iter(pattern.iter_spans(data))))
+    assert first == (0, 1) and peak < 16 << 20, peak
+    head = data[:4096]
+    assert list(pattern.iter_spans(head)) == regex_spans(pattern, head)
+    rng = random.Random(17)
+    mixed = bytes(rng.choice([0x01, 0x02, 0x03, 0x00]) for _ in range(4096))
+    for overlapping in (False, True):
+        both = compile_pattern(text, "yara_hex", overlapping=overlapping)
+        spans = list(both.iter_spans(mixed))
+        assert len(spans) > 500 and spans == regex_spans(both, mixed)
+
+
+def test_open_stretches_that_would_not_fit_are_rejected_before_their_arrays_exist(monkeypatch):
+    text = "( 01 [0-2] 02 | 03 ) " + " ".join(["[-] 04"] * 20)
+    pattern = compile_pattern(text, "yara_hex")
+    assert pattern.engine == "exact" and pattern.max_length is None
+    data = bytearray(2 << 20)
+    data[0:21] = b"\x03" + b"\x04" * 20
+    data = bytes(data)
+    read = lambda address, length: data[address : address + length]  # noqa: E731
+    monkeypatch.setattr(exact, "MAX_MEMORY", 1 << 25)  # 20 arrays of a 2 MiB block need 40 MiB
+    peak, error = traced_peak(lambda: scan(read, [(0, len(data))], pattern, unbounded_overlap=MAX_OVERLAP))
+    assert isinstance(error, ParseError) and "too many unbounded jumps for the reach setting" in str(error)
+    assert peak < 16 << 20, peak  # rejected before the arrays were made
+    # with the default reach the blocks are 1 MiB and fit
+    result = scan(read, [(0, len(data))], pattern)
+    assert [(match.offset, match.length) for match in result.matches] == [(0, 21)]
+
+
+def test_the_window_of_a_long_pattern_covers_its_length():
+    # a window of 4096 starts recomputed the sets over the whole 11.5 MiB reach for every window (150 s per block)
+    text = "01 ( 02 [0-1] 03 | 04 ) " + " ".join(["[1048576]"] * 11) + " 05"
+    pattern = compile_pattern(text, "yara_hex", overlapping=True)
+    plan = pattern.plan
+    assert pattern.engine == "exact" and plan.window >= plan.max_length > 11 << 20
+    gap = 11 * 1048576
+    data = bytearray(plan.max_length + 4096)
+    expected = []
+    for start, head in ((100, b"\x01\x02\x03"), (2000, b"\x01\x04"), (3000, b"\x01\x02\x00\x03")):
+        data[start : start + len(head)] = head
+        data[start + len(head) + gap] = 0x05
+        expected.append((start, start + len(head) + gap + 1))
+    data = bytes(data)
+    began = time.perf_counter()
+    assert list(pattern.iter_spans(data)) == expected
+    assert time.perf_counter() - began < 30.0
+    assert regex_spans(pattern, data) == expected
 
 
 def test_choose_plan_edge_cases():

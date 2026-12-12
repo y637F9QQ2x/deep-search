@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import json
 from types import SimpleNamespace
@@ -194,7 +195,8 @@ def test_byte_report_notes(sample_view, settings):
     plugin.execute_byte_search(sample_view, SearchQuery("yara_hex", "4D 5A // MZ 90 00"))
     assert "this part is not searched: 'MZ 90 00'" in sample_view.reports[-1][1]
     plugin.execute_byte_search(sample_view, SearchQuery("yara_hex", "48 [-] 64"))
-    assert "setting deepSearch.unboundedOverlapKiB" in sample_view.reports[-1][1]
+    assert "setting deep\\_search.unboundedOverlapKiB" in sample_view.reports[-1][1]  # Markdown-escaped
+    assert "setting deep_search.unboundedOverlapKiB" in sample_view.reports[-1][2]
 
 
 def test_references_follow_their_setting(sample_view, settings):
@@ -312,10 +314,12 @@ def test_find_uses_the_kept_query_when_history_is_off(sample_view, settings):
 
 def test_find_refuses_raw_searches_and_reports_failures(sample_view, monkeypatch):
     plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A", scope="view"), show=False)
-    bn_adapter.add_to_history(sample_view, SearchQuery("hex", "4D", scope="raw"), 5)
+    kept = plugin.last_results(sample_view)
+    # the most recent search of this session is a raw file search
+    plugin._keep_results(sample_view, dataclasses.replace(kept, query=SearchQuery("hex", "4D", scope="raw")))
     assert plugin.cmd_next(sample_view, 0) is None
     assert "raw file offsets" in last_message()
-    bn_adapter.remove_from_history(sample_view)
+    plugin._keep_results(sample_view, kept)
 
     def parse_error(*args, **kwargs):
         raise ParseError("bad scope")
@@ -330,6 +334,30 @@ def test_find_refuses_raw_searches_and_reports_failures(sample_view, monkeypatch
     monkeypatch.setattr(bn_adapter, "find_adjacent", explode)
     task = plugin.cmd_next(sample_view, 0)
     assert task.error == "RuntimeError: view closed" and "The search failed" in last_message()
+
+
+def test_find_refuses_a_raw_search_from_the_stored_history(sample_view):
+    bn_adapter.add_to_history(sample_view, SearchQuery("hex", "4D", scope="raw"), 5)
+    plugin._RESULTS.clear()  # nothing ran in this session: the stored history is used
+    assert plugin.cmd_next(sample_view, 0) is None
+    assert "raw file offsets" in last_message()
+
+
+def test_repeat_and_find_use_the_newest_search_when_history_is_off(sample_view, settings):
+    older, newer = SearchQuery("hex", "4D 5A 90"), SearchQuery("hex", "4D 5A")
+    plugin.execute_byte_search(sample_view, older, show=False)
+    assert bn_adapter.load_history(sample_view) == [older]
+    settings.set_integer(plugin.KEY_HISTORY_SIZE, 0)
+    plugin.execute_byte_search(sample_view, newer, show=False)
+    assert bn_adapter.load_history(sample_view) == [older]  # the stored history is stale now
+    assert plugin.cmd_repeat(sample_view).query == newer
+    task = plugin.cmd_next(sample_view, 0x400000)
+    assert task.query == newer and task.found == 0x400013  # the older search would find only 0x401100
+    answer({})
+    assert plugin.cmd_hex(sample_view).query == newer  # the form starts from the newest search too
+    # with nothing in this session the stored history is used
+    plugin._RESULTS.clear()
+    assert plugin.cmd_repeat(sample_view).query == older
 
 
 def test_search_problems_are_not_reported_as_crashes(sample_view):
@@ -400,9 +428,9 @@ def test_edit_and_run_keeps_selections(sample_view):
 def test_history_off_messages(sample_view, settings):
     settings.set_integer(plugin.KEY_HISTORY_SIZE, 0)
     assert plugin.cmd_repeat(sample_view) is None
-    assert last_message() == "Search history is turned off (setting deepSearch.historySize is 0)."
+    assert last_message() == "Search history is turned off (setting deep_search.historySize is 0)."
     assert plugin.cmd_history(sample_view) is None
-    assert last_message() == "Search history is turned off (setting deepSearch.historySize is 0)."
+    assert last_message() == "Search history is turned off (setting deep_search.historySize is 0)."
 
 
 def test_save_last_results(sample_view, tmp_path):
@@ -416,7 +444,9 @@ def test_save_last_results(sample_view, tmp_path):
     assert default == "deep-search-results.csv"
     path = tmp_path / "all.csv"
     binaryninja.SAVE_FILENAME = str(path)
-    text = plugin.cmd_save(sample_view)
+    task = plugin.cmd_save(sample_view)  # the file is written by a background task
+    assert isinstance(task, plugin.ExportTask) and task.finished and task.error is None
+    text = task.text
     rows = list(csv.reader(io.StringIO(path.read_text(encoding="utf-8"))))
     assert len(rows) == 1 + 10000 and text.startswith("Saved 10000 result(s) as CSV")
     assert last_message() == text + "."
@@ -426,7 +456,7 @@ def test_save_last_results(sample_view, tmp_path):
     plugin.cmd_save(sample_view)
     assert len(json.loads(json_path.read_text(encoding="utf-8"))["matches"]) == 2
     binaryninja.SAVE_FILENAME = str(tmp_path)  # a directory
-    assert plugin.cmd_save(sample_view).startswith("Could not save")
+    assert plugin.cmd_save(sample_view).text.startswith("Could not save")
     assert binaryninja.MESSAGES[-1][3] == binaryninja.MessageBoxIcon.ErrorIcon
 
 
@@ -457,7 +487,8 @@ def test_clear_one_search_or_everything(sample_view, settings):
     assert binaryninja.MESSAGES[-1][1] == "Remove the 2 tag(s) of hex 4D 5A?\n\nUndo restores them."
     binaryninja.CHOICE_RESPONSES.append(1)
     binaryninja.MESSAGE_RESPONSES.append(YES)
-    assert plugin.cmd_clear(sample_view) == (2, 0)
+    task = plugin.cmd_clear(sample_view)
+    assert (task.removed, task.cleared) == (2, 0)
     assert last_message() == "Removed 2 tag(s) and cleared 0 highlight(s)."
     assert [data for _a, _t, data in sample_view.all_tags()] == ['string "Hello" (ascii) (5 bytes)']
 
@@ -466,12 +497,113 @@ def test_clear_when_tags_cannot_be_listed(sample_view, monkeypatch):
     plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
     monkeypatch.setattr(bn_adapter, "plugin_tags", lambda bv: None)
     binaryninja.MESSAGE_RESPONSES.append(YES)
-    assert plugin.cmd_clear(sample_view) == (-1, 0)
+    task = plugin.cmd_clear(sample_view)
+    assert (task.removed, task.cleared) == (-1, 0)
     assert "Remove all tag(s) of type 'Deep Search'" in binaryninja.MESSAGES[-2][1]
     assert "Undo" not in binaryninja.MESSAGES[-2][1]  # removing the whole tag type may not be undoable
     assert last_message() == "Removed the tag type with all its tags and cleared 0 highlight(s)."
     assert plugin.cmd_clear(sample_view) == (0, 0)
     assert last_message() == "There are no Deep Search tags or highlights to clear."
+
+
+class CancelAfter(plugin.ClearTask):
+    """A ClearTask whose Cancel button is pressed after ``polls`` looks at it."""
+
+    def __init__(self, bv, label=None, polls=1):
+        self.limit = polls
+        self.seen = 0
+        plugin.ClearTask.__init__(self, bv, label)
+
+    @property
+    def cancelled(self):
+        self.seen += 1
+        return self.seen > self.limit
+
+    @cancelled.setter
+    def cancelled(self, value):
+        pass
+
+
+def test_a_cancelled_clear_keeps_what_it_did_not_reach(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "CANCEL_CHECK_INTERVAL", 1)
+    records = bn_adapter.apply_highlights(sample_view, [0x400010, 0x400015, 0x400017])
+    bn_adapter.remember_highlights(sample_view, records)
+    task = CancelAfter(sample_view, polls=1)  # cancelled after the first highlight
+    task.start()
+    assert (task.removed, task.cleared, task.stopped) == (0, 1, True) and task.error is None
+    assert bn_adapter.load_highlight_records(sample_view) == records[1:]
+    assert sorted(sample_view.functions[0].highlights) == [0x400015, 0x400017]
+    assert sample_view.undo_log == ["begin", "commit"]
+    assert last_message() == "Removed 0 tag(s) and cleared 1 highlight(s) (cancelled)."
+    # Clear Tags and Highlights again finds the rest
+    binaryninja.MESSAGE_RESPONSES.append(YES)
+    task = plugin.cmd_clear(sample_view)
+    assert (task.removed, task.cleared, task.stopped) == (0, 2, False)
+    assert bn_adapter.load_highlight_records(sample_view) == []
+
+
+def test_clear_reports_tags_it_could_not_remove(sample_view, monkeypatch):
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    listed = bn_adapter.plugin_tags(sample_view)
+    ghost = (0x401200, binaryninja.Tag(sample_view.get_tag_type(bn_adapter.TAG_TYPE_NAME), "hex 4D 5A (2 bytes)"))
+    monkeypatch.setattr(bn_adapter, "plugin_tags", lambda bv: listed + [ghost])
+    binaryninja.MESSAGE_RESPONSES.append(YES)
+    task = plugin.cmd_clear(sample_view)
+    assert (task.removed, task.failed) == (2, 1)
+    assert last_message() == "Removed 2 tag(s) and cleared 0 highlight(s). 1 tag(s) could not be removed."
+
+
+def test_clear_and_save_failures_are_reported(sample_view, monkeypatch, tmp_path):
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+
+    def explode(*args, **kwargs):
+        raise MemoryError("too many results")
+
+    monkeypatch.setattr(bn_adapter, "clear_plugin_annotations", explode)
+    binaryninja.MESSAGE_RESPONSES.append(YES)
+    task = plugin.cmd_clear(sample_view)
+    assert task.error == "MemoryError: too many results"
+    assert last_message().startswith("The removal of tags and highlights failed: MemoryError")
+    monkeypatch.setattr(plugin, "render_export", explode)
+    binaryninja.SAVE_FILENAME = str(tmp_path / "x.csv")
+    task = plugin.cmd_save(sample_view)
+    assert task.error == "MemoryError: too many results" and task.text is None
+    assert last_message().startswith("The saving of the results failed: MemoryError")
+
+
+def test_a_cancelled_search_adds_no_tags_or_highlights(sample_view, settings):
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 1  # the scan is told to stop after its first poll
+
+    outcome = plugin.execute_byte_search(sample_view, SearchQuery("hex", "00"), cancelled=cancelled)
+    assert outcome.result.cancelled and outcome.hits
+    assert sample_view.all_tags() == [] and sample_view.functions[0].highlights == {}
+    assert plugin.CANCELLED_ANNOTATION_NOTE in sample_view.reports[-1][2]
+    assert bn_adapter.load_highlight_records(sample_view) == []
+    il = plugin.execute_il_search(sample_view, SearchQuery("il", "e", il_level="disassembly"), cancelled=lambda: True)
+    assert il.cancelled and sample_view.all_tags() == []
+
+
+def test_annotating_stops_when_the_search_is_cancelled(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "CANCEL_CHECK_INTERVAL", 4)
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 2  # polled at items 0, 4 and 8 of the highlights
+
+    items = [(address, "t") for address in range(0x400010, 0x40001D)]
+    config = plugin.Config(tag_results=False, highlight=True)
+    notes = plugin._annotate(sample_view, items, config, cancelled=cancelled)
+    stored = bn_adapter.load_highlight_records(sample_view)
+    assert stored == [(0x400010, 0x400010), (0x400010, 0x400015), (0x400010, 0x400017)]
+    assert sorted(sample_view.functions[0].highlights) == [start for _function, start in stored]
+    assert notes[0] == "Highlighted 3 instruction(s)." and "cancelled" in notes[-1]
+    assert sample_view.undo_log == ["begin", "commit"]
 
 
 def test_confirm_treats_failures_as_no(monkeypatch):

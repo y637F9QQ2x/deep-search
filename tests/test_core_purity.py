@@ -104,12 +104,21 @@ def test_only_adapter_and_plugin_import_binaryninja(path):
         assert relative(path) in ("deep_search/bn_adapter.py", "deep_search/plugin.py")
 
 
-FORBIDDEN_MODULES = {"tomllib", "subprocess", "socket", "urllib", "http", "requests", "ctypes", "pickle", "marshal",
-                     "shelve", "ftplib", "smtplib", "telnetlib", "asyncio", "multiprocessing"}
+FORBIDDEN_MODULES = {"tomllib", "subprocess", "socket", "ssl", "urllib", "http", "requests", "ctypes", "pickle",
+                     "marshal", "shelve", "ftplib", "smtplib", "telnetlib", "asyncio", "multiprocessing", "webbrowser"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 FORBIDDEN_TYPING = {"Self", "TypeAlias", "override", "TypeVarTuple", "Unpack", "LiteralString", "Never"}
-FORBIDDEN_ATTRIBUTES = {("enum", "StrEnum"), ("itertools", "batched"), ("datetime", "UTC"), ("asyncio", "TaskGroup"),
-                        ("os", "system"), ("os", "popen"), ("os", "execv"), ("os", "spawnv")}
+FORBIDDEN_ATTRIBUTES = {("enum", "StrEnum"), ("itertools", "batched"), ("datetime", "UTC"), ("asyncio", "TaskGroup")}
+FORBIDDEN_OS = {"system", "popen", "startfile", "fork", "remove", "unlink"}  # and every exec* and spawn* function
+
+
+def forbidden_os(name):
+    return name in FORBIDDEN_OS or name.startswith(("exec", "spawn"))
+
+
+def test_the_os_check_covers_every_exec_and_spawn_function():
+    assert all(forbidden_os(name) for name in ("system", "execv", "execlpe", "spawnv", "spawnvpe", "fork", "unlink"))
+    assert not any(forbidden_os(name) for name in ("path", "fspath", "environ", "sep", "listdir"))
 
 
 @pytest.mark.parametrize("path", PLUGIN_FILES, ids=relative)
@@ -126,8 +135,10 @@ def test_no_forbidden_constructs(path):
         if isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 assert (node.module, alias.name) not in FORBIDDEN_ATTRIBUTES, relative(path)
+                assert not (node.module == "os" and forbidden_os(alias.name)), (relative(path), alias.name)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             assert (node.value.id, node.attr) not in FORBIDDEN_ATTRIBUTES, relative(path)
+            assert not (node.value.id == "os" and forbidden_os(node.attr)), (relative(path), node.attr)
 
 
 @pytest.mark.parametrize("path", PLUGIN_FILES + TEST_FILES, ids=relative)
@@ -180,6 +191,84 @@ def test_core_has_no_mutable_module_state(path):
             raise AssertionError((relative(path), "global statement"))
     for node in ast.walk(tree):
         assert not isinstance(node, ast.Global), (relative(path), "global statement")
+
+
+def read_text(name):
+    with open(os.path.join(REPO, name), "rb") as handle:
+        return handle.read().decode("utf-8")
+
+
+def test_gitattributes_forces_lf():
+    assert read_text(".gitattributes") == "* text=auto eol=lf\n"
+
+
+def test_pyproject_configures_only_the_tools_and_enforces_coverage():
+    lines = read_text("pyproject.toml").split("\n")
+    assert lines[0] == "# Deep Search is a Binary Ninja plugin, not an installable Python distribution."
+    assert "[project]" not in lines
+    report = lines[lines.index("[tool.coverage.report]"):]
+    assert 'include = ["deep_search/core/*"]' in report and "fail_under = 90" in report
+    assert 'source = ["deep_search/core"]' in lines and "branch = true" in lines
+
+
+def test_ci_runs_three_systems_and_python_3_10_to_3_13():
+    ci = read_text(os.path.join(".github", "workflows", "ci.yml"))
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "fail-fast: false" in ci
+    assert "python -m coverage run -m pytest" in ci and "python -m coverage report" in ci
+    release = read_text(os.path.join(".github", "workflows", "release.yml"))
+    assert "Vector35/plugin_actions@v1" in release
+
+
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with", "clau" + "de", "anthro" + "pic")
+"""Spelled in pieces so that this file does not match itself."""
+
+
+def test_no_ai_attribution_in_the_shipped_text():
+    for name in ("README.md", "plugin.json", "pyproject.toml", "LICENSE"):
+        lowered = read_text(name).lower()
+        for phrase in ATTRIBUTION_PHRASES:
+            assert phrase not in lowered, (name, phrase)
+    for path in PLUGIN_FILES:
+        with open(path, encoding="utf-8") as handle:
+            lowered = handle.read().lower()
+        for phrase in ATTRIBUTION_PHRASES:
+            assert phrase not in lowered, (relative(path), phrase)
+
+
+def shipped_text_files():
+    """Every text file of the repository (what a clone ships), without caches and git's own files."""
+    skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov"}
+    found = []
+    for directory, dirs, files in os.walk(REPO):
+        dirs[:] = sorted(name for name in dirs if name not in skipped)
+        for name in sorted(files):
+            if name.endswith((".py", ".md", ".json", ".toml", ".yml", ".yaml", ".txt", ".cfg")) or name in (
+                    "LICENSE", ".gitignore", ".gitattributes"):
+                found.append(os.path.join(directory, name))
+    return found
+
+
+PERSONAL_PATHS = tuple(drive + sep + folder for drive in ("C:", "c:") for sep in ("/", "\\", "\\\\")
+                       for folder in ("Users", "Tools")) + ("/" + "home/", "/" + "Users/")
+"""Spelled in pieces so that this file does not match itself."""
+
+
+def test_no_personal_paths_in_the_shipped_text():
+    files = shipped_text_files()
+    assert {relative(path) for path in files} >= {"README.md", "plugin.json", "pyproject.toml", "LICENSE",
+                                                  ".github/workflows/ci.yml", "deep_search/plugin.py"}
+    for path in files:
+        with open(path, "rb") as handle:
+            text = handle.read().decode("utf-8")
+        for personal in PERSONAL_PATHS:
+            assert personal not in text, (relative(path), personal)
+
+
+@pytest.mark.parametrize("module", ["errors", "textutil", "models"])
+def test_every_core_module_has_its_own_tests(module):
+    assert os.path.isfile(os.path.join(REPO, "tests", "test_core_%s.py" % module)), module
 
 
 def test_root_init_has_the_required_guard():

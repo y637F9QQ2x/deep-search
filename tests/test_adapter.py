@@ -8,7 +8,14 @@ import binaryninja
 from deep_search import bn_adapter
 from deep_search.core.errors import ParseError
 from deep_search.core.models import Location
-from deep_search.core.query import SearchQuery, highlights_to_json
+from deep_search.core.query import (
+    SearchQuery,
+    StoredState,
+    highlights_to_json,
+    history_to_json,
+    state_from_json,
+    state_to_json,
+)
 
 CYAN = binaryninja.HighlightStandardColor.CyanHighlightColor
 
@@ -24,6 +31,13 @@ def test_view_name(sample_view):
     assert bn_adapter.view_name(sample_view) == "sample.exe"
     assert bn_adapter.view_name(SimpleNamespace()) == "binary view"
     assert bn_adapter.view_name(SimpleNamespace(file=SimpleNamespace(filename=""))) == "binary view"
+
+
+@pytest.mark.parametrize("filename, name", [("C:\\samples\\a.exe", "a.exe"), ("/tmp/b.bndb", "b.bndb"),
+                                            ("C:/x\\y/c.dll", "c.dll"), ("plain.bin", "plain.bin"),
+                                            ("C:\\dir\\", "binary view")])
+def test_view_name_splits_both_separators_on_every_os(filename, name):
+    assert bn_adapter.view_name(SimpleNamespace(file=SimpleNamespace(filename=filename))) == name
 
 
 def test_segment_ranges(sample_view):
@@ -362,6 +376,23 @@ def test_apply_and_clear_highlights(sample_view):
     assert bn_adapter.apply_highlights(sample_view, [0x400010, 0x400017], limit=1) == [(0x400010, 0x400010)]
 
 
+def test_existing_highlights_are_left_alone(sample_view):
+    red = binaryninja.HighlightStandardColor.RedHighlightColor
+    check_mz, helper = sample_view.functions
+    helper.set_user_instr_highlight(0x400048, red)  # the user's own highlight
+    records = bn_adapter.apply_highlights(sample_view, [0x400013, 0x400048, 0x400049])
+    assert records == [(0x400010, 0x400010)]  # (0x400040, 0x400048) is not recorded as Deep Search's
+    assert helper.get_instr_highlight(0x400048).color == red
+    bn_adapter.remember_highlights(sample_view, records)
+    assert bn_adapter.clear_annotations(sample_view) == (0, 1)
+    assert helper.get_instr_highlight(0x400048).color == red and check_mz.highlights == {}
+    # a custom color and a highlight that cannot be read are not overwritten either
+    helper.set_user_instr_highlight(0x400043, binaryninja.HighlightColor(red=1, green=2, blue=3))
+    check_mz.get_instr_highlight = lambda addr, arch=None: 1 / 0
+    assert bn_adapter.apply_highlights(sample_view, [0x400013, 0x400043]) == []
+    assert helper.get_instr_highlight(0x400043).red == 1
+
+
 def test_clear_highlights_skips_functions_that_fail(sample_view):
     check_mz = sample_view.functions[0]
     check_mz.set_user_instr_highlight(0x400010, CYAN)
@@ -396,9 +427,9 @@ def test_history_storage(sample_view):
     history = [SearchQuery("hex", "4D 5A"), SearchQuery("il", "call")]
     assert bn_adapter.save_history(sample_view, history)
     assert bn_adapter.load_history(sample_view) == history
-    sample_view.store_metadata(bn_adapter.HISTORY_KEY, "{corrupt")
+    sample_view.store_metadata(bn_adapter.STATE_KEY, "{corrupt")
     assert bn_adapter.load_history(sample_view) == []
-    sample_view.store_metadata(bn_adapter.HISTORY_KEY, [1, 2, 3])
+    sample_view.store_metadata(bn_adapter.STATE_KEY, [1, 2, 3])
     assert bn_adapter.load_history(sample_view) == []
 
     class ReadOnly:
@@ -417,7 +448,7 @@ def test_highlight_record_storage(sample_view):
     assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
     assert bn_adapter.remember_highlights(sample_view, [(3, 4), (1, 2)])
     assert bn_adapter.load_highlight_records(sample_view) == [(1, 2), (3, 4)]
-    sample_view.store_metadata(bn_adapter.HIGHLIGHTS_KEY, "nonsense")
+    sample_view.store_metadata(bn_adapter.STATE_KEY, "nonsense")
     assert bn_adapter.load_highlight_records(sample_view) == []
 
     class ReadOnly:
@@ -430,6 +461,16 @@ def test_highlight_record_storage(sample_view):
     assert not bn_adapter.remember_highlights(ReadOnly(), [(1, 2)])
 
 
+def test_history_and_highlight_records_share_one_document(sample_view):
+    query = SearchQuery("hex", "4D 5A")
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    assert bn_adapter.add_to_history(sample_view, query, 5)
+    assert set(sample_view.metadata) == {bn_adapter.STATE_KEY}
+    assert state_from_json(sample_view.query_metadata(bn_adapter.STATE_KEY)) == StoredState((query,), ((1, 2),))
+    assert bn_adapter.remove_from_history(sample_view)  # clearing the history keeps the highlight records
+    assert bn_adapter.load_highlight_records(sample_view) == [(1, 2)] and bn_adapter.load_history(sample_view) == []
+
+
 def test_clear_annotations(sample_view):
     assert bn_adapter.clear_annotations(sample_view) == (0, 0)
     bn_adapter.apply_tags(sample_view, [(0x400013, "a"), (0x401100, "b")], 10)
@@ -440,16 +481,116 @@ def test_clear_annotations(sample_view):
     assert bn_adapter.clear_annotations(sample_view) == (2, 1)
     assert sample_view.all_tags() == [(0x401000, "Mine", "keep me")]
     assert sample_view.functions[0].highlights == {}
-    with pytest.raises(KeyError):
-        sample_view.query_metadata(bn_adapter.HIGHLIGHTS_KEY)
+    assert bn_adapter.load_highlight_records(sample_view) == []
+    assert state_from_json(sample_view.query_metadata(bn_adapter.STATE_KEY)).highlights == ()
     assert sample_view.undo_log[-2:] == ["begin", "commit"]
 
 
+NEWER_STATE = '{"highlights":[[4194320,4194320]],"queries":[{"future":1,"kind":"hex","text":"4D"}],"version":2}'
+
+
+def test_a_state_of_a_newer_version_is_never_overwritten(sample_view):
+    from deep_search import plugin
+
+    sample_view.store_metadata(bn_adapter.STATE_KEY, NEWER_STATE)
+    plugin._register_settings()
+    binaryninja.Settings().set_bool(plugin.KEY_HIGHLIGHT, True)
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    assert sample_view.query_metadata(bn_adapter.STATE_KEY) == NEWER_STATE  # byte-identical
+    assert bn_adapter.state_is_newer(sample_view)
+    # highlights that could not be recorded (and so never cleared) are not set; tagging still works
+    assert sample_view.functions[0].highlights == {} and len(sample_view.all_tags()) == 2
+    assert plugin.NEWER_STATE_HIGHLIGHT_NOTE in plugin.last_results(sample_view).summary.notes
+
+    def warnings():
+        return [text for level, text in binaryninja.LOG if level == "warn" and "newer version" in text]
+
+    assert len(warnings()) == 1 and bn_adapter.STATE_KEY in warnings()[0]
+    assert not bn_adapter.add_to_history(sample_view, SearchQuery("hex", "90"), 5)
+    assert not bn_adapter.remove_from_history(sample_view)
+    assert not bn_adapter.save_history(sample_view, [])
+    assert not bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    assert bn_adapter.load_history(sample_view) == [] and bn_adapter.load_highlight_records(sample_view) == []
+    bn_adapter.clear_annotations(sample_view)
+    assert sample_view.query_metadata(bn_adapter.STATE_KEY) == NEWER_STATE
+    assert len(warnings()) == 1  # logged once per view and session
+
+
+def test_the_newer_state_warning_without_session_storage(sample_view, monkeypatch):
+    sample_view.store_metadata(bn_adapter.STATE_KEY, NEWER_STATE)
+    monkeypatch.setattr(type(sample_view), "session_data", property(lambda self: 1 / 0))
+    assert not bn_adapter.add_to_history(sample_view, SearchQuery("hex", "90"), 5)
+    assert not bn_adapter.add_to_history(sample_view, SearchQuery("hex", "91"), 5)
+    assert len([text for level, text in binaryninja.LOG if level == "warn" and "newer version" in text]) == 2
+    assert sample_view.query_metadata(bn_adapter.STATE_KEY) == NEWER_STATE
+
+
+def test_the_documents_of_earlier_versions_carry_over(sample_view):
+    """Earlier versions kept the history and the highlight records as two documents under other keys."""
+    older = [SearchQuery("hex", "4D 5A"), SearchQuery("il", "call")]
+    sample_view.store_metadata(bn_adapter.LEGACY_HISTORY_KEY, history_to_json(older))
+    sample_view.store_metadata(bn_adapter.LEGACY_HIGHLIGHTS_KEY, highlights_to_json([(0x400010, 0x400010)]))
+    before = sample_view.metadata
+    assert bn_adapter.load_history(sample_view) == older
+    assert bn_adapter.load_highlight_records(sample_view) == [(0x400010, 0x400010)]
+    assert sample_view.metadata == before  # reading writes nothing
+    newest = SearchQuery("regex", "MZ")
+    assert bn_adapter.add_to_history(sample_view, newest, 20)
+    assert set(sample_view.metadata) == {bn_adapter.STATE_KEY}  # the old documents are part of the state now
+    state = state_from_json(sample_view.query_metadata(bn_adapter.STATE_KEY))
+    assert state == StoredState((newest,) + tuple(older), ((0x400010, 0x400010),))
+    # Clear Tags and Highlights still finds a highlight an earlier version set, and keeps the history
+    sample_view.functions[0].set_user_instr_highlight(0x400010, CYAN)
+    assert bn_adapter.clear_annotations(sample_view) == (0, 1)
+    assert sample_view.functions[0].highlights == {}
+    assert bn_adapter.load_history(sample_view) == [newest] + older
+
+
+def test_old_documents_next_to_the_state_are_merged_without_duplicates(sample_view):
+    first, second, third = SearchQuery("hex", "01"), SearchQuery("hex", "02"), SearchQuery("hex", "03")
+    sample_view.store_metadata(bn_adapter.STATE_KEY, state_to_json([first, second], [(1, 2)]))
+    sample_view.store_metadata(bn_adapter.LEGACY_HISTORY_KEY, history_to_json([second, third]))
+    sample_view.store_metadata(bn_adapter.LEGACY_HIGHLIGHTS_KEY, highlights_to_json([(1, 2), (3, 4)]))
+    assert bn_adapter.load_history(sample_view) == [first, second, third]
+    assert bn_adapter.load_highlight_records(sample_view) == [(1, 2), (3, 4)]
+    assert bn_adapter.remember_highlights(sample_view, [(5, 6)])
+    assert set(sample_view.metadata) == {bn_adapter.STATE_KEY}
+    assert bn_adapter.load_history(sample_view) == [first, second, third]
+    assert bn_adapter.load_highlight_records(sample_view) == [(1, 2), (3, 4), (5, 6)]
+
+
+def test_unreadable_documents_of_earlier_versions(sample_view):
+    newer = '{"queries":[],"version":2}'
+    sample_view.store_metadata(bn_adapter.LEGACY_HISTORY_KEY, newer)  # never written by Deep Search: kept
+    sample_view.store_metadata(bn_adapter.LEGACY_HIGHLIGHTS_KEY, "nonsense")  # corrupt: nothing to carry over
+    assert bn_adapter.load_history(sample_view) == [] and bn_adapter.load_highlight_records(sample_view) == []
+    query = SearchQuery("hex", "90")
+    assert bn_adapter.add_to_history(sample_view, query, 5)
+    assert sample_view.query_metadata(bn_adapter.LEGACY_HISTORY_KEY) == newer
+    assert bn_adapter.LEGACY_HIGHLIGHTS_KEY not in sample_view.metadata
+    assert bn_adapter.load_history(sample_view) == [query]
+
+
+def test_old_documents_stay_until_the_state_is_written(sample_view, monkeypatch):
+    older = [SearchQuery("hex", "01")]
+    sample_view.store_metadata(bn_adapter.LEGACY_HISTORY_KEY, history_to_json(older))
+
+    def refuse(key, value, *args, **kwargs):
+        raise RuntimeError("read-only database")
+
+    monkeypatch.setattr(sample_view, "store_metadata", refuse)
+    assert not bn_adapter.add_to_history(sample_view, SearchQuery("hex", "02"), 5)
+    assert bn_adapter.load_history(sample_view) == older  # nothing was lost
+    assert set(sample_view.metadata) == {bn_adapter.LEGACY_HISTORY_KEY}
+
+
 def test_clear_annotations_survives_metadata_removal_failure(sample_view):
-    sample_view.store_metadata(bn_adapter.HIGHLIGHTS_KEY, highlights_to_json([(0x400010, 0x400010)]))
+    sample_view.store_metadata(bn_adapter.LEGACY_HIGHLIGHTS_KEY, highlights_to_json([(0x400010, 0x400010)]))
 
     def refuse(key):
         raise RuntimeError("cannot remove")
 
     sample_view.remove_metadata = refuse
+    assert bn_adapter.clear_annotations(sample_view) == (0, 0)
+    assert bn_adapter.STATE_KEY in sample_view.metadata  # the state was written; the old document is merged again
     assert bn_adapter.clear_annotations(sample_view) == (0, 0)

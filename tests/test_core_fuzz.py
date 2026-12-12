@@ -25,6 +25,8 @@ from deep_search.core.query import (
     history_from_json,
     history_to_json,
     load_json,
+    state_from_json,
+    state_to_json,
 )
 from deep_search.core.reader import ByteReader
 from deep_search.core.scanner import chunked_scan, scan
@@ -169,7 +171,7 @@ def test_fuzz_hex_parser():
 
 def test_fuzz_yara_parser():
     rng = random.Random(SEED)
-    seeds = ["{ E2 34 ?? C8 A? FB }", "F4 23 [4-6] 62 B4", "F4 23 ( 62 B4 | 56 | 45 ?? 67 ) 45", "~00 [-] ~?1 // c\n 00",
+    seeds = ["{ 3C 91 ?? 7E B? 0D }", "6A 1F [4-6] 8E 03", "6A 1F ( 8E 03 | C5 | 72 ?? 2B ) 72", "~00 [-] ~?1 // c\n 00",
              "{ 4D /* x */ ( 5A [0-2] 90 | 00 ) [3-] 01 }"]
     for index in range(ITERATIONS):
         choice = index % 3
@@ -308,6 +310,26 @@ def test_fuzz_highlight_documents():
             continue
         assert records == sorted(set(records))
         assert highlights_from_json(highlights_to_json(records)) == records
+
+
+def test_fuzz_state_documents():
+    rng = random.Random(SEED)
+    valid = state_to_json([SearchQuery("hex", "4D 5A"), SearchQuery("il", "call")], [(0x401000, 0x401004)])
+    for index in range(ITERATIONS):
+        if index % 2:
+            text = mutate(rng, valid, '{}[]",:0123456789aeghilqrstuvx ')
+        else:
+            parts = {"version": rng.choice([1, 1, 2, 0, True, "1"]),
+                     "queries": rng.choice([[], [{"kind": "hex", "text": "01"}, 5], {}, "x", None]),
+                     "highlights": rng.choice([[[1, 2], [3]], [[True, 1]], "x", 7, [[1 << 64, 1]]])}
+            text = dump_json({key: value for key, value in parts.items() if rng.random() < 0.8})
+        try:
+            state = state_from_json(text)
+        except ParseError:
+            continue
+        assert all(isinstance(query, SearchQuery) for query in state.history)
+        assert list(state.highlights) == sorted(set(state.highlights))
+        assert state_from_json(state_to_json(state.history, state.highlights)) == state
 
 
 def test_fuzz_json_loader():

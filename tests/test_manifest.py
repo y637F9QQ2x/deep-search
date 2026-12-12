@@ -113,7 +113,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.0.1"
     with open(os.path.join(REPO, "deep_search", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [
@@ -139,7 +139,7 @@ def test_install_instructions(manifest):
     with open(os.path.join(REPO, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
     for value in manifest["installinstructions"].values():
-        assert "Extension Manager" in value and "plugins folder" in value
+        assert value == "Install via the Extension Manager (Plugins > Manage Extensions)."
     assert "Extension Manager" in readme and "user plugins folder" in readme
 
 
@@ -169,7 +169,75 @@ def test_readme_documents_commands_and_settings():
         readme = handle.read()
     for command in plugin.COMMAND_NAMES:
         assert command.split("\\", 1)[1] in readme, command
+        assert "Plugins > Deep Search > %s" % command.split("\\", 1)[1] in readme, command
     for key, properties in plugin.SETTINGS:
         assert "`%s`" % key in readme, key
         row = [line for line in readme.splitlines() if line.startswith("| `%s`" % key)]
         assert row and json.dumps(properties["default"]) in row[0], key
+        assert "| %s |" % properties["title"] in row[0], key
+    # the block size is 1 MiB or larger (the reach, or the longest match of a long pattern), not a fixed 1 MiB
+    description = dict(plugin.SETTINGS)[plugin.KEY_UNBOUNDED_OVERLAP]["description"]
+    for text in (readme, description):
+        assert "in 1 MiB blocks" not in text and "the 1 MiB block" not in text
+        for found in re.finditer("1 MiB", text):
+            assert "or of" in text[found.end() : found.end() + 60], text[found.start() : found.end() + 60]
+    assert "BN_PYTHON_DIR" in readme and "| Variable |" in readme
+
+
+def test_long_description_makes_no_speed_claims(manifest):
+    words = re.findall(r"[a-z]+", manifest["longdescription"].lower())
+    assert not {"fast", "fastest", "blazing", "best", "first", "only"} & set(words)
+
+
+def test_long_description_follows_the_markdown_pattern(manifest):
+    text = manifest["longdescription"]
+    assert len(text) >= 100 and "\n## Features\n" in text and "\n## Usage\n" in text
+    from deep_search import plugin
+
+    for command in plugin.COMMAND_NAMES:  # the Usage paragraph names every command
+        assert command.split("\\", 1)[1] in text, command
+    assert "YARA documentation" in text and "not affiliated with or endorsed by" in text
+
+
+def _readme():
+    with open(os.path.join(REPO, "README.md"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _section(readme, heading):
+    assert "\n## %s\n" % heading in readme, heading
+    return " ".join(readme.split("\n## %s\n" % heading, 1)[1].split("\n## ", 1)[0].split())
+
+
+CREDITED = ("Binary Ninja's Find", "Vector35", "YARA", "VirusTotal", "BSD-3-Clause", "XORSearch", "Didier Stevens",
+            "public domain", "binaryninja-yara", "starfleetcadet75", "binja_native_sigscan", "rikodot",
+            "binja_coolsigmaker", "unknowntrojan", "AGPL-3.0", "IDA Pro SigMaker", "A200K", "Hex-Rays", "x64dbg",
+            "Shift-Or", "Baeza-Yates", "Gonnet")
+
+
+def test_readme_credits_prior_art():
+    section = _section(_readme(), "Prior art")
+    for name in CREDITED:
+        assert name in section, name
+    assert ("No code from these projects is used; this implementation follows the public YARA documentation"
+            in section)
+    assert "not affiliated with or endorsed by Vector35, VirusTotal, Didier Stevens, Hex-Rays" in section
+    for claim in ("the first", "the only", "the best", "better than", "faster than", "unlike"):
+        assert claim not in section.lower(), claim
+
+
+def test_readme_sections_and_license_line():
+    readme = _readme()
+    for heading in ("Installation", "Commands", "Settings", "Limitations", "Prior art", "Development", "License"):
+        assert "\n## %s\n" % heading in readme, heading
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    assert "Kazuma Matsumoto" not in readme  # the copyright holder is named in LICENSE only
+    license_section = _section(readme, "License")
+    assert "release.yml" in license_section and "sample_plugin" in license_section and "MIT" in license_section
+    # the settings and metadata keys of earlier versions are documented with their replacements
+    from deep_search import plugin
+
+    assert "`deepSearch.*`" in readme and "alias" in _section(readme, "Settings")
+    for key, _properties in plugin.SETTINGS:
+        assert "`%s`" % plugin.legacy_key(key) not in readme.replace("(for example `deepSearch.maxResults`)", ""), key
+    assert "`deep_search.state`" in readme and "`deep_search.history`" in readme

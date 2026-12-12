@@ -1,15 +1,24 @@
-"""Search queries and the JSON documents stored in a database.
+"""Search queries and the JSON document stored in a database.
 
-Two small documents are kept in the Binary Ninja database as metadata
-strings:
+One small document is kept in the Binary Ninja database as a metadata
+string, the state of the view:
 
-* the search history - ``{"version": 1, "queries": [...]}``,
-* the instructions highlighted by the plugin, so they can be cleared
-  again - ``{"version": 1, "highlights": [[function_start, address], ...]}``.
+``{"version": 1, "queries": [...], "highlights": [[function_start, address], ...]}``
 
-Both are parsed defensively (size cap, integer-length cap, no NaN or
-Infinity, nesting errors reported as :class:`ParseError`).  Query fields
-added in later versions are optional, so older histories still load.
+``queries`` is the search history (newest first) and ``highlights`` lists
+the instructions highlighted by the plugin, so they can be cleared again.
+Earlier versions stored the two lists as separate documents,
+``{"version": 1, "queries": [...]}`` and ``{"version": 1, "highlights":
+[...]}``; :func:`history_from_json` and :func:`highlights_from_json` still
+read them, so the adapter can carry them over into the state document.
+
+Every document is parsed defensively (size cap, integer-length cap, no NaN
+or Infinity, nesting errors reported as :class:`ParseError`).  Query fields
+added in later versions are optional, so older histories still load, and a
+missing or malformed list of the state document counts as empty.  A
+document whose version is newer than FORMAT_VERSION raises
+:class:`NewerFormatError` (a :class:`ParseError`), so the caller can leave
+it untouched instead of replacing it.
 """
 
 from __future__ import annotations
@@ -19,7 +28,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .errors import ParseError
+from .errors import NewerFormatError, ParseError
 from .matcher import Pattern
 from .pattern import (
     ENDIANS,
@@ -29,6 +38,7 @@ from .pattern import (
     MAX_PATTERN_CHARS,
     STRING_VARIANTS,
     VALUE_WIDTHS,
+    check_pattern,
     compile_pattern,
     normalize_encodings,
     normalize_kind,
@@ -56,7 +66,8 @@ MAX_FUNCTION_FILTER = 256
 FORMAT_VERSION = 1
 MAX_HISTORY = 50
 MAX_HIGHLIGHTS = 100_000
-MAX_STORED_JSON = 1 << 22
+MAX_STORED_JSON = 1 << 22  # size cap of the separate history and highlight documents of earlier versions
+MAX_STATE_JSON = 1 << 24  # size cap of the state document: a full history and MAX_HIGHLIGHTS records fit
 MAX_JSON_INT_DIGITS = 24
 ADDRESS_LIMIT = 1 << 64
 
@@ -78,10 +89,11 @@ def _reject_constant(name: str) -> Any:
     raise ParseError("%s is not allowed" % name)
 
 
-def load_json(text: Any, what: str = "document") -> Any:
-    """``json.loads`` with a size cap that raises only :class:`ParseError`."""
+def load_json(text: Any, what: str = "document", limit: Optional[int] = None) -> Any:
+    """``json.loads`` with a size cap (``limit``, default MAX_STORED_JSON) that raises only :class:`ParseError`."""
+    cap = MAX_STORED_JSON if limit is None else limit
     if isinstance(text, (bytes, bytearray)):
-        if len(text) > MAX_STORED_JSON:
+        if len(text) > cap:
             raise ParseError("%s is too large" % what)
         try:
             text = bytes(text).decode("utf-8")
@@ -89,7 +101,7 @@ def load_json(text: Any, what: str = "document") -> Any:
             raise ParseError("%s is not UTF-8 text" % what) from None
     if not isinstance(text, str):
         raise ParseError("%s must be text, not %s" % (what, type(text).__name__))
-    if len(text) > MAX_STORED_JSON:
+    if len(text) > cap:
         raise ParseError("%s is too large" % what)
     try:
         return json.loads(text, parse_int=_parse_int, parse_constant=_reject_constant)
@@ -106,6 +118,15 @@ def dump_json(payload: Any) -> str:
 def _has_version(data: Any) -> bool:
     """True for an object whose ``version`` is exactly FORMAT_VERSION (``true`` does not count)."""
     return isinstance(data, dict) and _is_int(data.get("version")) and data["version"] == FORMAT_VERSION
+
+
+def _check_version(data: Any, what: str) -> None:
+    """Raise :class:`NewerFormatError` for a newer version, :class:`ParseError` for any other unsupported one."""
+    if isinstance(data, dict) and _is_int(data.get("version")) and data["version"] > FORMAT_VERSION:
+        raise NewerFormatError("the stored %s document was written by a newer Deep Search (format version %d; this "
+                               "version reads %d)" % (what, data["version"], FORMAT_VERSION))
+    if not _has_version(data):
+        raise ParseError("unsupported %s format" % what)
 
 
 def _valid_address(value: Any) -> bool:
@@ -271,6 +292,29 @@ class SearchQuery:
         else:
             line_matcher(self.text, not self.ignore_case, self.match_mode)
 
+    def validate(self) -> None:
+        """:meth:`check` without building a text string's forms: cheap enough for an input form.
+
+        A text string is checked with :func:`check_pattern` (encodings, XOR
+        keys and the projected size of its forms); the search compiles it
+        once when it runs.
+        """
+        if not self.is_byte_search:
+            line_matcher(self.text, not self.ignore_case, self.match_mode)
+            return
+        check_pattern(
+            self.text,
+            self.kind,
+            encoding=self.encoding,
+            ignore_case=self.ignore_case,
+            overlapping=self.overlapping,
+            variant=self.variant,
+            xor_keys=self.xor_keys,
+            null_terminated=self.null_terminated,
+            width=self.width,
+            endian=self.endian,
+        )
+
     def label(self, limit: int = 120) -> str:
         """One-line human description of what is searched, at most ``limit`` characters."""
         text = " ".join(self.text.split()) if self.kind in ("hex", "yara_hex", KIND_VALUE, KIND_IL) else self.text
@@ -407,24 +451,18 @@ def remember(history: Sequence[SearchQuery], query: SearchQuery, limit: int = MA
     return items[:limit]
 
 
-def history_to_json(history: Iterable[SearchQuery]) -> str:
+def _query_dicts(history: Iterable[SearchQuery]) -> List[Dict[str, Any]]:
     queries = []
     for query in history:
         if not isinstance(query, SearchQuery):
             raise TypeError("history items must be SearchQuery objects")
         if len(queries) < MAX_HISTORY:
             queries.append(query.to_dict())
-    return dump_json({"version": FORMAT_VERSION, "queries": queries})
+    return queries
 
 
-def history_from_json(text: Any) -> List[SearchQuery]:
-    """Parse a history document; invalid entries are dropped, duplicates removed."""
-    data = load_json(text, "search history")
-    if not _has_version(data):
-        raise ParseError("unsupported search history format")
-    items = data.get("queries")
-    if not isinstance(items, list):
-        raise ParseError("search history has no query list")
+def _queries_from(items: List[Any]) -> List[SearchQuery]:
+    """The valid, distinct queries of a stored list (at most MAX_HISTORY)."""
     result: List[SearchQuery] = []
     for item in items:
         if len(result) >= MAX_HISTORY:
@@ -438,11 +476,26 @@ def history_from_json(text: Any) -> List[SearchQuery]:
     return result
 
 
+def history_to_json(history: Iterable[SearchQuery]) -> str:
+    """A separate history document, as earlier versions stored it (see :func:`state_to_json`)."""
+    return dump_json({"version": FORMAT_VERSION, "queries": _query_dicts(history)})
+
+
+def history_from_json(text: Any) -> List[SearchQuery]:
+    """Parse a separate history document; invalid entries are dropped, duplicates removed."""
+    data = load_json(text, "search history")
+    _check_version(data, "search history")
+    items = data.get("queries")
+    if not isinstance(items, list):
+        raise ParseError("search history has no query list")
+    return _queries_from(items)
+
+
 # --------------------------------------------------------------------------
 # highlight records
 # --------------------------------------------------------------------------
-def highlights_to_json(records: Iterable[Tuple[int, int]]) -> str:
-    """Serialize ``(function_start, instruction_address)`` pairs (sorted, unique)."""
+def _record_lists(records: Iterable[Tuple[int, int]]) -> List[List[int]]:
+    """``(function_start, instruction_address)`` pairs as sorted, unique lists (at most MAX_HIGHLIGHTS)."""
     unique = set()
     for record in records:
         if not isinstance(record, (tuple, list)) or len(record) != 2:
@@ -451,18 +504,11 @@ def highlights_to_json(records: Iterable[Tuple[int, int]]) -> str:
         if not _valid_address(function_start) or not _valid_address(address):
             raise ValueError("invalid highlight record %r" % (record,))
         unique.add((function_start, address))
-    ordered = sorted(unique)[:MAX_HIGHLIGHTS]
-    return dump_json({"version": FORMAT_VERSION, "highlights": [list(item) for item in ordered]})
+    return [list(item) for item in sorted(unique)[:MAX_HIGHLIGHTS]]
 
 
-def highlights_from_json(text: Any) -> List[Tuple[int, int]]:
-    """Parse highlight records; malformed entries are dropped."""
-    data = load_json(text, "highlight records")
-    if not _has_version(data):
-        raise ParseError("unsupported highlight record format")
-    items = data.get("highlights")
-    if not isinstance(items, list):
-        raise ParseError("highlight records have no list")
+def _records_from(items: List[Any]) -> List[Tuple[int, int]]:
+    """The well-formed, distinct records of a stored list, sorted (at most MAX_HIGHLIGHTS)."""
     unique = set()
     for item in items:
         if len(unique) >= MAX_HIGHLIGHTS:
@@ -470,3 +516,51 @@ def highlights_from_json(text: Any) -> List[Tuple[int, int]]:
         if isinstance(item, list) and len(item) == 2 and _valid_address(item[0]) and _valid_address(item[1]):
             unique.add((item[0], item[1]))
     return sorted(unique)
+
+
+def highlights_to_json(records: Iterable[Tuple[int, int]]) -> str:
+    """A separate highlight document, as earlier versions stored it (see :func:`state_to_json`)."""
+    return dump_json({"version": FORMAT_VERSION, "highlights": _record_lists(records)})
+
+
+def highlights_from_json(text: Any) -> List[Tuple[int, int]]:
+    """Parse a separate highlight document; malformed entries are dropped."""
+    data = load_json(text, "highlight records")
+    _check_version(data, "highlight record")
+    items = data.get("highlights")
+    if not isinstance(items, list):
+        raise ParseError("highlight records have no list")
+    return _records_from(items)
+
+
+# --------------------------------------------------------------------------
+# the state document
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StoredState:
+    """What a database keeps for Deep Search: the search history (newest first) and the highlighted instructions."""
+
+    history: Tuple[SearchQuery, ...] = ()
+    highlights: Tuple[Tuple[int, int], ...] = ()
+
+
+def state_to_json(history: Iterable[SearchQuery], highlights: Iterable[Tuple[int, int]]) -> str:
+    """The state document of ``history`` (at most MAX_HISTORY queries) and ``highlights`` (sorted, unique)."""
+    return dump_json({"version": FORMAT_VERSION, "queries": _query_dicts(history),
+                      "highlights": _record_lists(highlights)})
+
+
+def state_from_json(text: Any) -> StoredState:
+    """Parse a state document.
+
+    A missing or malformed ``queries`` or ``highlights`` list counts as
+    empty, and invalid entries are dropped; text that is not a state
+    document raises :class:`ParseError`, and a newer format
+    :class:`NewerFormatError`.
+    """
+    data = load_json(text, "Deep Search state", MAX_STATE_JSON)
+    _check_version(data, "Deep Search state")
+    queries = data.get("queries")
+    records = data.get("highlights")
+    return StoredState(tuple(_queries_from(queries if isinstance(queries, list) else [])),
+                       tuple(_records_from(records if isinstance(records, list) else [])))

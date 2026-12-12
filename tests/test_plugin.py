@@ -417,7 +417,9 @@ def test_clear_command(sample_view, settings):
     settings.set_bool(plugin.KEY_HIGHLIGHT, True)
     plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
     binaryninja.MESSAGE_RESPONSES.append(YES)
-    assert plugin.cmd_clear(sample_view) == (2, 1)
+    task = plugin.cmd_clear(sample_view)  # the removal runs in a background task
+    assert isinstance(task, plugin.ClearTask) and task.finished and task.error is None
+    assert (task.removed, task.cleared) == (2, 1)
     question = binaryninja.MESSAGES[-2]
     assert question[2] == binaryninja.MessageBoxButtonSet.YesNoButtonSet
     assert "Remove 2 tag(s) of type 'Deep Search'" in question[1] and "1 instruction(s)" in question[1]

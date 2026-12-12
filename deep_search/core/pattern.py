@@ -63,6 +63,7 @@ __all__ = [
     "Pattern",
     "STRING_VARIANTS",
     "VALUE_WIDTHS",
+    "check_pattern",
     "codec_name",
     "compile_pattern",
     "hidden_by_line_comment",
@@ -176,6 +177,8 @@ _YARA_ONLY = frozenset(b"[]()|~{}")
 _Q = ord("?")
 
 _ANY_BYTE = ByteMatch(0, 0)
+_EXACT = tuple(ByteMatch(value) for value in range(256))  # shared elements of the 256 exact bytes (immutable)
+_TOO_MANY_VARIANTS = "the text has too many variants to search at once; shorten it or narrow the XOR keys"
 
 
 def _is_bool(value: object) -> bool:
@@ -660,7 +663,7 @@ def _case_variants(char: str) -> Tuple[str, ...]:
 
 
 def _literal(data: bytes) -> Tuple[ByteMatch, ...]:
-    return tuple(ByteMatch(value) for value in data)
+    return tuple(_EXACT[value] for value in data)
 
 
 def _variants(encoded: Sequence[bytes]) -> Tuple[Element, ...]:
@@ -678,7 +681,7 @@ def _variants(encoded: Sequence[bytes]) -> Tuple[Element, ...]:
         if len(differing) == 1:
             index = differing[0]
             # distinct variants that agree everywhere else differ at ``index``
-            choice = Alternation(tuple((ByteMatch(data[index]),) for data in encoded))
+            choice = Alternation(tuple((_EXACT[data[index]],) for data in encoded))
             return _literal(first[:index]) + (choice,) + _literal(first[index + 1 :])
     return (Alternation(tuple(_literal(data) for data in encoded)),)
 
@@ -746,6 +749,8 @@ def string_elements(
 def _xor_element(element: Element, key: int) -> Element:
     """``element`` for data that was XORed with ``key``."""
     if isinstance(element, ByteMatch):
+        if element.is_exact:
+            return _EXACT[element.value ^ key]
         return ByteMatch(element.value ^ (key & element.mask), element.mask, element.negated)
     if isinstance(element, Alternation):
         return Alternation(tuple(tuple(_xor_element(item, key) for item in option) for option in element.options))
@@ -783,6 +788,65 @@ def parse_xor_keys(keys: object) -> Tuple[int, int]:
     return low, high
 
 
+def _string_plan(
+    text: str,
+    encodings: Sequence[str],
+    ignore_case: bool,
+    variant: str,
+    xor_keys: Tuple[int, int],
+    null_terminated: bool,
+) -> Tuple[List[Tuple[str, Tuple[Element, ...]]], List[Tuple[str, bytes]]]:
+    """Check a text string and the size of all its forms without building any XOR or base64 form.
+
+    Returns the distinct plain sequences ``(encoding, elements)`` and, for the
+    base64 variants, ``(label, bytes)`` of every base64 form.  Raises
+    :class:`ParseError` for a character an encoding cannot represent, for
+    ignore case with base64, and - before anything big is built - when the
+    forms would together be longer than MAX_VARIANT_BYTES (the same total
+    :func:`_compile_string` checks once they exist, so the accepted inputs
+    are the same).
+    """
+    several = len(encodings) > 1
+    capped = variant in ("plain", "xor")  # a XOR form is as long as its plain form
+    plain: List[Tuple[str, Tuple[Element, ...]]] = []
+    size = 0
+    for name in encodings:
+        sequence = _encoded_sequence(text, name, ignore_case, null_terminated)
+        if all(sequence != existing for _label, existing in plain):
+            plain.append((name, sequence))
+            size += length_bounds(sequence)[0]
+            if capped and size > MAX_VARIANT_BYTES:
+                raise ParseError(_TOO_MANY_VARIANTS)
+    if variant == "xor":
+        low, high = xor_keys
+        if size * (high - low + 1) > MAX_VARIANT_BYTES:
+            raise ParseError(_TOO_MANY_VARIANTS)
+    if capped:
+        return plain, []
+    if ignore_case:
+        raise ParseError("ignore case cannot be combined with base64 (the case changes every base64 character)")
+    encoded: List[Tuple[str, bytes]] = []
+    total = 0
+    for name in encodings:
+        codec = codec_name(name)
+        data = b"".join(_encode_char(char, codec, name, index) for index, char in enumerate(text))
+        if null_terminated:
+            data += _encode_char("\0", codec, name, len(text))
+        for form in _base64_forms(data):
+            label = "base64" + (" " + name if several else "")
+            encoded.append((label, form))
+            total += len(form)
+            if variant == "base64wide":
+                wide = form.decode("ascii").encode("utf-16-le")
+                encoded.append((label + " wide", wide))
+                total += len(wide)
+    if total > MAX_VARIANT_BYTES:
+        raise ParseError(_TOO_MANY_VARIANTS)
+    if not encoded:
+        raise ParseError("the text is too short to have a base64 form")  # pragma: no cover - 1 byte gives one
+    return plain, encoded
+
+
 def _string_variants(
     text: str,
     encodings: Sequence[str],
@@ -793,36 +857,18 @@ def _string_variants(
 ) -> List[Tuple[str, Tuple[Element, ...]]]:
     """``(label, elements)`` of every alternative form of a text string, in matching order."""
     several = len(encodings) > 1
-    plain: List[Tuple[str, Tuple[Element, ...]]] = []
-    for name in encodings:
-        sequence = _encoded_sequence(text, name, ignore_case, null_terminated)
-        if all(sequence != existing for _label, existing in plain):
-            plain.append((name, sequence))
+    plain, encoded = _string_plan(text, encodings, ignore_case, variant, xor_keys, null_terminated)
     if variant == "plain":
         return plain if several else [("", plain[0][1])]
-    result: List[Tuple[str, Tuple[Element, ...]]] = []
     if variant == "xor":
+        result: List[Tuple[str, Tuple[Element, ...]]] = []
         low, high = xor_keys
         for key in range(low, high + 1):
             for name, sequence in plain:
                 label = "xor 0x%02x" % key + (" " + name if several else "")
                 result.append((label, tuple(_xor_element(element, key) for element in sequence)))
         return result
-    if ignore_case:
-        raise ParseError("ignore case cannot be combined with base64 (the case changes every base64 character)")
-    for name in encodings:
-        codec = codec_name(name)
-        data = b"".join(_encode_char(char, codec, name, index) for index, char in enumerate(text))
-        if null_terminated:
-            data += _encode_char("\0", codec, name, len(text))
-        for form in _base64_forms(data):
-            label = "base64" + (" " + name if several else "")
-            result.append((label, _literal(form)))
-            if variant == "base64wide":
-                result.append((label + " wide", _literal(form.decode("ascii").encode("utf-16-le"))))
-    if not result:
-        raise ParseError("the text is too short to have a base64 form")  # pragma: no cover - 1 byte gives one
-    return result
+    return [(label, _literal(data)) for label, data in encoded]
 
 
 # --------------------------------------------------------------------------
@@ -1150,10 +1196,12 @@ def _compile_string(text: str, encoding: Union[str, Sequence[str]], ignore_case:
                     variant: str, xor_keys: Tuple[int, int], null_terminated: bool) -> Pattern:
     text = _check_text(text)
     encodings = normalize_encodings(encoding)
+    # _string_variants checks the projected size first (_string_plan, shared with check_pattern); this
+    # total of the built forms is only a safety net
     forms = _string_variants(text, encodings, ignore_case, variant, xor_keys, null_terminated)
     total = sum(length_bounds(items)[0] for _label, items in forms)
-    if total > MAX_VARIANT_BYTES:
-        raise ParseError("the text has too many variants to search at once; shorten it or narrow the XOR keys")
+    if total > MAX_VARIANT_BYTES:  # pragma: no cover - _string_plan rejects these before they are built
+        raise ParseError(_TOO_MANY_VARIANTS)
     if len(forms) == 1:
         elements: Tuple[Element, ...] = forms[0][1]
     else:
@@ -1179,6 +1227,56 @@ def _compile_value(text: str, width: int, endian: str, overlapping: bool) -> Pat
     return pattern_from_elements(KIND_VALUE, text, elements, overlapping, canonical, variants)
 
 
+def _checked_kind(text: object, kind: object, ignore_case: object, overlapping: object, variant: object,
+                  null_terminated: object) -> str:
+    """The canonical kind of a pattern after the checks that every kind shares."""
+    if not isinstance(text, str):
+        raise ParseError("pattern text must be a string, not %s" % type(text).__name__)
+    if len(text) > MAX_PATTERN_CHARS:
+        raise ParseError("pattern longer than %d characters" % MAX_PATTERN_CHARS)
+    name = normalize_kind(kind)
+    if not _is_bool(ignore_case) or not _is_bool(overlapping) or not _is_bool(null_terminated):
+        raise ParseError("ignore_case, overlapping and null_terminated must be booleans")
+    if variant not in STRING_VARIANTS:
+        raise ParseError("unknown string variant %r; expected one of %s" % (variant, ", ".join(STRING_VARIANTS)))
+    if name != KIND_STRING and (variant != "plain" or null_terminated):
+        raise ParseError("XOR, base64 and NUL-terminated forms apply only to text strings")
+    return name
+
+
+def check_pattern(
+    text: str,
+    kind: str,
+    *,
+    encoding: Union[str, Sequence[str]] = "ascii",
+    ignore_case: bool = False,
+    overlapping: bool = False,
+    variant: str = "plain",
+    xor_keys: object = (1, 255),
+    null_terminated: bool = False,
+    width: int = 4,
+    endian: str = "little",
+) -> None:
+    """Raise :class:`ParseError` for the inputs :func:`compile_pattern` rejects, without its cost for text strings.
+
+    A text string is checked as :func:`compile_pattern` checks it - the
+    options, the text, the encodings, the XOR keys and the projected size of
+    all its forms - but none of its XOR or base64 forms, its combined
+    alternation or its regular expressions is built, so even the longest
+    accepted text takes a fraction of a second.  Every other kind is
+    compiled; its cost is bounded by the MAX_PATTERN_CHARS limit of the text.
+    The arguments are those of :func:`compile_pattern`.
+    """
+    name = _checked_kind(text, kind, ignore_case, overlapping, variant, null_terminated)
+    if name != KIND_STRING:
+        compile_pattern(text, name, encoding=encoding, ignore_case=ignore_case, overlapping=overlapping,
+                        variant=variant, xor_keys=xor_keys, null_terminated=null_terminated, width=width,
+                        endian=endian)
+        return
+    keys = parse_xor_keys(xor_keys)
+    _string_plan(_check_text(text), normalize_encodings(encoding), ignore_case, variant, keys, null_terminated)
+
+
 def compile_pattern(
     text: str,
     kind: str,
@@ -1198,19 +1296,10 @@ def compile_pattern(
     ``xor_keys`` and ``null_terminated`` only apply to string patterns,
     ``ignore_case`` only to string and regex patterns, and ``width``
     (1, 2, 4 or 8 bytes) and ``endian`` (``little``, ``big``, ``both``) only to
-    value patterns.  Raises :class:`ParseError` for any invalid input.
+    value patterns.  Raises :class:`ParseError` for any invalid input
+    (:func:`check_pattern` finds the same problems more cheaply).
     """
-    if not isinstance(text, str):
-        raise ParseError("pattern text must be a string, not %s" % type(text).__name__)
-    if len(text) > MAX_PATTERN_CHARS:
-        raise ParseError("pattern longer than %d characters" % MAX_PATTERN_CHARS)
-    name = normalize_kind(kind)
-    if not _is_bool(ignore_case) or not _is_bool(overlapping) or not _is_bool(null_terminated):
-        raise ParseError("ignore_case, overlapping and null_terminated must be booleans")
-    if variant not in STRING_VARIANTS:
-        raise ParseError("unknown string variant %r; expected one of %s" % (variant, ", ".join(STRING_VARIANTS)))
-    if name != KIND_STRING and (variant != "plain" or null_terminated):
-        raise ParseError("XOR, base64 and NUL-terminated forms apply only to text strings")
+    name = _checked_kind(text, kind, ignore_case, overlapping, variant, null_terminated)
     if name == KIND_REGEX:
         return _compile_regex_pattern(text, ignore_case, overlapping)
     if name == KIND_STRING:

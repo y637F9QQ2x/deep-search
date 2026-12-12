@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import base64
+import random
 import sys
+import tracemalloc
 
 import pytest
 
-from deep_search.core.elements import Alternation, ByteMatch, format_elements
+import deep_search.core.pattern as pattern_module
+from deep_search.core.elements import Alternation, ByteMatch, format_elements, length_bounds
 from deep_search.core.errors import ParseError
 from deep_search.core.matcher import Match
 from deep_search.core.pattern import (
     MAX_VARIANT_BYTES,
     _base64_forms,
     _case_variants,
+    check_pattern,
     codec_name,
     compile_pattern,
     hidden_by_line_comment,
@@ -307,6 +311,130 @@ def test_variant_limits_and_errors():
         compile_pattern("4D", "hex", null_terminated=True)
     with pytest.raises(ParseError):
         compile_pattern("x", "string", null_terminated=1)
+
+
+def traced_peak(function):
+    """``(peak bytes allocated while function() ran, the ParseError it raised or None)``."""
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        try:
+            function()
+        except ParseError as exc:
+            error = exc
+        else:
+            error = None
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if started:
+            tracemalloc.stop()
+    return peak, error
+
+
+def test_too_many_xor_forms_are_rejected_before_they_are_built():
+    # 16384 characters in three encodings and 255 keys: 20.9 million elements were built before the check
+    peak, error = traced_peak(lambda: compile_pattern("x" * 16384, "string", encoding="ascii+utf16le+utf16be",
+                                                      variant="xor", xor_keys=(1, 255)))
+    assert error is not None and "too many variants" in str(error)
+    assert peak < 32 << 20, peak
+
+
+def test_too_many_base64_forms_are_rejected_before_they_are_built():
+    peak, error = traced_peak(lambda: compile_pattern("x" * 16384, "string",
+                                                      encoding="utf32le+utf32be+utf16le+utf16be",
+                                                      variant="base64wide"))
+    assert error is not None and "too many variants" in str(error)
+    assert peak < 32 << 20, peak
+
+
+def test_the_variant_limit_boundary_is_unchanged(monkeypatch):
+    longest = MAX_VARIANT_BYTES // 255
+    peak, error = traced_peak(lambda: check_pattern("x" * longest, "string", variant="xor", xor_keys=(1, 255)))
+    assert error is None and peak < 32 << 20  # accepted, and checked without building the 255 forms
+    for check in (check_pattern, compile_pattern):
+        with pytest.raises(ParseError) as info:
+            check("x" * (longest + 1), "string", variant="xor", xor_keys=(1, 255))
+        assert "too many variants" in str(info.value)
+    # the same boundary through a full compile, with a smaller limit
+    monkeypatch.setattr(pattern_module, "MAX_VARIANT_BYTES", 255 * 4)
+    assert len(compile_pattern("x" * 4, "string", variant="xor", xor_keys=(1, 255)).variants) == 255
+    with pytest.raises(ParseError):
+        compile_pattern("x" * 5, "string", variant="xor", xor_keys=(1, 255))
+    monkeypatch.setattr(pattern_module, "MAX_VARIANT_BYTES", 9)
+    compile_pattern("abc", "string", encoding="ascii+utf16le")  # 3 + 6 bytes: exactly the limit
+    with pytest.raises(ParseError):
+        compile_pattern("abcd", "string", encoding="ascii+utf16le")  # 4 + 8 bytes
+
+
+def test_the_size_check_agrees_with_the_built_forms(monkeypatch):
+    rng = random.Random(29)
+    names = ["ascii", "utf8", "utf16le", "utf16be", "utf32le", "latin1", "cp1252"]
+    checked = rejected = 0
+    for _ in range(300):
+        text = "".join(rng.choice("abcXYZ09 -") for _ in range(rng.randint(1, 10)))
+        encodings = "+".join(rng.sample(names, rng.randint(1, 4)))
+        variant = rng.choice(["plain", "xor", "base64", "base64wide"])
+        low = rng.randint(0, 255)
+        keys = (low, min(255, low + rng.randint(0, 20)))
+        ignore_case = variant in ("plain", "xor") and rng.random() < 0.3
+        nul = rng.random() < 0.3
+        options = dict(encoding=encodings, ignore_case=ignore_case, variant=variant, xor_keys=keys, null_terminated=nul)
+        monkeypatch.setattr(pattern_module, "MAX_VARIANT_BYTES", 1 << 40)
+        forms = pattern_module._string_variants(text, normalize_encodings(encodings), ignore_case, variant, keys, nul)
+        total = sum(length_bounds(items)[0] for _label, items in forms)
+        limit = rng.randint(1, 2 * total)
+        monkeypatch.setattr(pattern_module, "MAX_VARIANT_BYTES", limit)
+        for check in (check_pattern, compile_pattern):
+            try:
+                check(text, "string", **options)
+            except ParseError as exc:
+                assert "too many variants" in str(exc) and total > limit, (text, options, total, limit)
+                rejected += 1
+            else:
+                assert total <= limit, (text, options, total, limit)
+            checked += 1
+    assert checked == 600 and 100 < rejected < 500
+
+
+def test_check_pattern_rejects_what_compile_pattern_rejects(monkeypatch):
+    monkeypatch.setattr(pattern_module, "MAX_VARIANT_BYTES", 600)
+    rng = random.Random(31)
+    texts = ["abc", "\u20ac", "\u30c6\u30b9\u30c8", "k\u212a", "\U0001f600x", "", "x" * 40, "Stra\u00dfe", "a\0b"]
+    encodings = ["ascii", "latin1", "cp932", "utf16le+ascii", "utf8+utf32be", "cp037", "nope_codec", "utf-16",
+                 "base64", "", 5, ["ascii", "utf8"]]
+    variants = ["plain", "xor", "base64", "base64wide", "rot13"]
+    keys = [(1, 255), (0, 0), "0x10-0x20", "9-1", (1,), "300", (3, 3)]
+    outcomes = set()
+    for _ in range(1500):
+        text = rng.choice(texts)
+        options = dict(encoding=rng.choice(encodings), ignore_case=rng.random() < 0.3, variant=rng.choice(variants),
+                       xor_keys=rng.choice(keys), null_terminated=rng.random() < 0.3)
+        try:
+            compile_pattern(text, "string", **options)
+        except ParseError as exc:
+            with pytest.raises(ParseError) as info:
+                check_pattern(text, "string", **options)
+            assert str(info.value) == str(exc), (text, options)
+            outcomes.add(str(exc).split(" ")[0])
+        else:
+            check_pattern(text, "string", **options)
+            outcomes.add("accepted")
+    assert "accepted" in outcomes and len(outcomes) > 5
+
+
+def test_check_pattern_compiles_the_other_kinds():
+    check_pattern("4D 5A", "hex")
+    check_pattern("{ 4D [2-4] 5A }", "yara")
+    check_pattern("0x401000", "value", width=8, endian="both")
+    for text, kind, options in (("4G", "hex", {}), ("(", "regex", {}), ("1", "value", {"width": 3}),
+                                ("4D", "hex", {"variant": "xor"}), ("4D", "glob", {}), (5, "hex", {}),
+                                ("x", "string", {"ignore_case": 1}), ("x" * 20000, "string", {})):
+        with pytest.raises(ParseError):
+            check_pattern(text, kind, **options)
 
 
 @pytest.mark.parametrize("keys, expected", [("1-255", (1, 255)), (" 0x20 ", (0x20, 0x20)), ("0x01 - 0x7f", (1, 0x7F)),

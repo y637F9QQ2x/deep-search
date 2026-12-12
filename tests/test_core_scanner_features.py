@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
+
 import pytest
 
+import deep_search.core.scanner as scanner_module
+from deep_search.core.models import ByteHit, SearchSummary
 from deep_search.core.pattern import compile_pattern
+from deep_search.core.report import render_export
 from deep_search.core.scanner import chunked_scan, scan
 
 
@@ -145,6 +152,29 @@ def test_group_spans_reach_the_scan_result():
     result = scan(lambda a, n: data[a : a + n], [(0, len(data))],
                   compile_pattern(r"ver=(?P<v>[0-9.]+);", "regex"), chunk_size=4)
     assert [(m.offset, m.groups) for m in result.matches] == [(10, ((4, 7),))]
+
+
+def test_the_bytes_kept_of_all_matches_are_capped(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_KEPT_TOTAL", 4096)
+    data = bytes(range(256)) * 40
+    result = scan(lambda a, n: data[a : a + n], [(0, len(data))], compile_pattern(r".{100}", "regex", overlapping=True),
+                  max_results=100000)
+    matches = result.matches
+    assert len(matches) == len(data) - 99
+    # 41 matches of 100 bytes reach the 4096 bytes; every later one keeps 64 bytes and is marked incomplete
+    assert all(match.complete and len(match.matched_bytes) == 100 for match in matches[:41])
+    assert all(not match.complete and match.matched_bytes == data[match.offset : match.offset + 64]
+               for match in matches[41:])
+    shortened = [note for note in result.notes if "of each further match" in note]
+    assert shortened == ["After 4 KiB of match bytes, only the first 64 bytes of each further match were kept."]
+    hits = [ByteHit(match) for match in matches[39:44]]
+    kind, text = render_export("hits.csv", SearchSummary("t"), byte_hits=hits)
+    rows = list(csv.DictReader(io.StringIO(text)))
+    assert kind == "csv" and [row["complete"] for row in rows] == ["yes", "yes", "no", "no", "no"]
+    kind, text = render_export("hits.json", SearchSummary("t"), byte_hits=hits)
+    assert kind == "json" and [item["complete"] for item in json.loads(text)["matches"]] == [True, True, False,
+                                                                                             False, False]
+    assert scanner_module.MAX_KEPT_TOTAL == 4096 and scanner_module.SHORT_KEPT == 64
 
 
 def test_note_for_open_ended_patterns():

@@ -1,12 +1,16 @@
+# Deep Search is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
 
-# Used by `python -m pytest --cov` (requires pytest-cov); not needed for plain test runs.
+# Used by `python -m coverage run -m pytest` and `python -m coverage report` (as in CI).
 [tool.coverage.run]
 source = ["deep_search/core"]
 branch = true
 
 [tool.coverage.report]
+include = ["deep_search/core/*"]
 fail_under = 90
 show_missing = true

@@ -104,6 +104,7 @@ USED_API = [
     ("binaryview.py", "BinaryView", "store_metadata", ["key", "md"]),
     ("binaryview.py", "BinaryView", "query_metadata", ["key"]),
     ("binaryview.py", "BinaryView", "remove_metadata", ["key"]),
+    ("binaryview.py", "BinaryView", "session_data", None),
     ("binaryview.py", "BinaryView", "undoable_transaction", []),
     ("binaryview.py", "BinaryView", "begin_undo_actions", []),
     ("binaryview.py", "BinaryView", "commit_undo_actions", []),
@@ -158,6 +159,8 @@ USED_API = [
     ("function.py", "Function", "address_ranges", None),
     ("function.py", "Function", "analysis_skipped", None),
     ("function.py", "Function", "remove_user_address_tag", ["addr", "tag"]),
+    ("function.py", "Function", "get_function_tags", []),
+    ("function.py", "Function", "remove_user_function_tag", ["tag"]),
     ("languagerepresentation.py", "LanguageRepresentationFunction", "get_linear_lines", ["instr"]),
     ("function.py", "Function", "get_basic_block_at", ["addr"]),
     ("function.py", "Function", "set_user_instr_highlight", ["addr", "color"]),
@@ -287,6 +290,14 @@ def test_fake_offers_the_same_member(module, class_name, member, params):
         if signature and signature[0] in ("self", "cls"):
             signature = signature[1:]
         assert signature[: len(params)] == params, (member, signature)
+
+
+def test_real_settings_support_aliases():
+    """The renamed settings list their old keys under "aliases", a documented property of the real API."""
+    settings_class = [node for node in tree("settings.py").body
+                      if isinstance(node, ast.ClassDef) and node.name == "Settings"]
+    assert settings_class
+    assert '"aliases"' in (ast.get_docstring(settings_class[0]) or "")
 
 
 @pytest.mark.parametrize("name", ENUMS)

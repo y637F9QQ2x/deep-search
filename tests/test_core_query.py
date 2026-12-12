@@ -5,14 +5,18 @@ import json
 import pytest
 
 import deep_search.core.query as query_module
-from deep_search.core.errors import ParseError
+from deep_search.core.errors import NewerFormatError, ParseError
 from deep_search.core.pattern import MAX_PATTERN_CHARS
 from deep_search.core.query import (
+    FORMAT_VERSION,
     MAX_HIGHLIGHTS,
     MAX_HISTORY,
+    ADDRESS_LIMIT,
     MAX_JSON_INT_DIGITS,
+    MAX_STATE_JSON,
     MAX_STORED_JSON,
     SearchQuery,
+    StoredState,
     dump_json,
     highlights_from_json,
     highlights_to_json,
@@ -20,6 +24,8 @@ from deep_search.core.query import (
     history_to_json,
     load_json,
     remember,
+    state_from_json,
+    state_to_json,
 )
 from deep_search.core.text_search import MAX_QUERY_CHARS
 
@@ -214,6 +220,36 @@ def test_invalid_history_documents(text):
         history_from_json(text)
 
 
+@pytest.mark.parametrize("parse, key", [(history_from_json, "queries"), (highlights_from_json, "highlights")])
+def test_documents_of_a_newer_version_are_told_apart(parse, key):
+    newer = dump_json({"version": FORMAT_VERSION + 1, key: []})
+    with pytest.raises(NewerFormatError) as info:
+        parse(newer)
+    assert isinstance(info.value, ParseError) and "newer Deep Search" in str(info.value)
+    for older_or_corrupt in (dump_json({"version": 0, key: []}), dump_json({"version": True, key: []}),
+                             dump_json({"version": "2", key: []}), "{corrupt", "[]"):
+        with pytest.raises(ParseError) as info:
+            parse(older_or_corrupt)
+        assert not isinstance(info.value, NewerFormatError), older_or_corrupt
+
+
+def test_validate_checks_without_compiling(monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("validate() must not compile a text string")
+
+    monkeypatch.setattr(query_module, "compile_pattern", never)
+    SearchQuery("string", "x" * 8000, variant="xor", xor_keys=(1, 255)).validate()
+    SearchQuery("il", "call").validate()
+    with pytest.raises(ParseError):
+        SearchQuery("string", "x" * 9000, variant="xor", xor_keys=(1, 255)).validate()
+    with pytest.raises(ParseError):
+        SearchQuery("string", "x", variant="base64", ignore_case=True).validate()
+    with pytest.raises(ParseError):
+        SearchQuery("il", "(", match_mode="regex").validate()
+    with pytest.raises(ParseError):
+        SearchQuery("hex", "4G").validate()  # other kinds are compiled by check_pattern itself
+
+
 def test_size_limit(monkeypatch):
     monkeypatch.setattr(query_module, "MAX_STORED_JSON", 64)
     with pytest.raises(ParseError):
@@ -261,3 +297,64 @@ def test_highlight_count_is_capped(monkeypatch):
     assert len(highlights_from_json(text)) == 5
     assert len(json.loads(highlights_to_json((i, i) for i in range(20)))["highlights"]) == 5
     assert MAX_HIGHLIGHTS == 100_000
+
+
+# --------------------------------------------------------------------------
+# the state document (history and highlight records under one key)
+# --------------------------------------------------------------------------
+def test_state_round_trip_and_format():
+    history = [SearchQuery("hex", "4D"), SearchQuery("il", "call")]
+    text = state_to_json(history, [(3, 4), (1, 2), (1, 2)])
+    assert state_from_json(text) == StoredState(tuple(history), ((1, 2), (3, 4)))
+    assert state_from_json(text.encode("utf-8")) == state_from_json(text)
+    assert state_to_json(history, [(1, 2), (3, 4)]) == text  # deterministic
+    payload = json.loads(text)
+    assert payload["version"] == FORMAT_VERSION and set(payload) == {"version", "queries", "highlights"}
+    assert state_from_json(state_to_json([], [])) == StoredState()
+    with pytest.raises(TypeError):
+        state_to_json(["4D"], [])
+    with pytest.raises(ValueError):
+        state_to_json([], [(1, -2)])
+
+
+def test_state_reads_the_lists_of_the_separate_documents_of_earlier_versions():
+    history = [SearchQuery("hex", "4D")]
+    assert state_from_json(history_to_json(history)) == StoredState(tuple(history), ())
+    assert state_from_json(highlights_to_json([(1, 2)])) == StoredState((), ((1, 2),))
+
+
+def test_state_tolerates_missing_and_malformed_parts():
+    assert state_from_json('{"version": 1}') == StoredState()
+    assert state_from_json('{"version": 1, "queries": {}, "highlights": "x"}') == StoredState()
+    text = dump_json({"version": 1, "queries": [{"kind": "hex"}, {"kind": "hex", "text": "01"}, "x"],
+                      "highlights": [[1], [2, 3], [-1, 2], [2, 3]]})
+    assert state_from_json(text) == StoredState((SearchQuery("hex", "01"),), ((2, 3),))
+    many = dump_json({"version": 1, "queries": [{"kind": "hex", "text": "%04X" % i} for i in range(200)]})
+    assert len(state_from_json(many).history) == MAX_HISTORY
+
+
+@pytest.mark.parametrize("text", ["", "{corrupt", "[]", "{}", '{"version": 0}', '{"version": true}',
+                                  '{"version": "1"}', b"\xff", None, 12, "[" * 100000])
+def test_invalid_state_documents(text):
+    with pytest.raises(ParseError) as info:
+        state_from_json(text)
+    assert not isinstance(info.value, NewerFormatError)
+
+
+def test_state_of_a_newer_version_is_told_apart():
+    with pytest.raises(NewerFormatError) as info:
+        state_from_json(dump_json({"version": FORMAT_VERSION + 1, "queries": [], "highlights": []}))
+    assert isinstance(info.value, ParseError) and "newer Deep Search" in str(info.value)
+
+
+def test_a_full_state_fits_its_size_cap():
+    """The longest history (MAX_HISTORY texts of 4-byte characters, 12 JSON bytes each) and MAX_HIGHLIGHTS
+    records of 20-digit addresses still read back: merging the two documents into one loses nothing."""
+    history = [SearchQuery("string", "\U0001F600" * (MAX_PATTERN_CHARS - 2) + "%02d" % index)
+               for index in range(MAX_HISTORY)]
+    records = [(ADDRESS_LIMIT - 1 - index, ADDRESS_LIMIT - 1) for index in range(MAX_HIGHLIGHTS)]
+    text = state_to_json(history, records)
+    assert MAX_STORED_JSON < len(text) <= MAX_STATE_JSON
+    state = state_from_json(text)
+    assert state.history == tuple(history) and len(state.highlights) == MAX_HIGHLIGHTS
+    assert MAX_STATE_JSON == 1 << 24

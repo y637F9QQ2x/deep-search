@@ -28,6 +28,10 @@ between two unreadable probes can then be missed.
 A regular expression anchored with ``^``/``\\A`` or ``$``/``\\Z`` only
 matches at the true start or end of a searched range, never next to an
 unreadable hole or at a chunk boundary.
+
+Each match keeps up to MAX_KEPT_BYTES of its bytes; once a scan has kept
+MAX_KEPT_TOTAL bytes, later matches keep only their first SHORT_KEPT bytes
+(a note says so), which bounds the memory of a scan with many long matches.
 """
 
 from __future__ import annotations
@@ -55,6 +59,8 @@ MAX_RANGES = 1 << 20
 MAX_UNREADABLE_SPANS = 1000
 MAX_READ_CALLS = 1 << 16  # read calls spent completing one short read
 ADDRESS_LIMIT = 1 << 64
+MAX_KEPT_TOTAL = 1 << 28  # match bytes kept by one scan before further matches keep only SHORT_KEPT bytes
+SHORT_KEPT = 64
 
 
 @dataclass
@@ -170,6 +176,8 @@ class _Scanner:
         self.cancel = cancelled
         self.progress = progress
         self.done = 0
+        self.kept = 0  # bytes of the matches kept so far (Match.matched_bytes)
+        self.shortened = False  # True once matches keep only SHORT_KEPT bytes
 
     # -- callbacks -----------------------------------------------------
     def stop_requested(self) -> bool:
@@ -280,6 +288,20 @@ class _Scanner:
         _add_span(self.result.unmapped, start, end)
 
     # -- scanning --------------------------------------------------------
+    def keep(self, data: bytes, begin: int, finish: int) -> bytes:
+        """The bytes of a match to keep: up to MAX_KEPT_BYTES, only SHORT_KEPT once MAX_KEPT_TOTAL are kept."""
+        if self.kept >= MAX_KEPT_TOTAL:
+            if not self.shortened:
+                self.shortened = True
+                self.result.notes.append(
+                    "After %s of match bytes, only the first %d bytes of each further match were kept."
+                    % (short_size(MAX_KEPT_TOTAL), SHORT_KEPT)
+                )
+            return data[begin : min(finish, begin + SHORT_KEPT)]
+        kept = data[begin : min(finish, begin + MAX_KEPT_BYTES)]
+        self.kept += len(kept)
+        return kept
+
     def scan_range(self, start: int, end: int) -> bool:
         """Scan one contiguous range; returns False when the whole scan must stop."""
         pattern = self.pattern
@@ -334,9 +356,7 @@ class _Scanner:
                 cancelled=self.stop_requested if self.cancel is not None else None,
             )
             for begin, finish, groups in found:
-                matches.append(
-                    Match(base + begin, finish - begin, data[begin : min(finish, begin + MAX_KEPT_BYTES)], groups)
-                )
+                matches.append(Match(base + begin, finish - begin, self.keep(data, begin, finish), groups))
                 resume = base + (begin + 1 if pattern.overlapping else finish)
                 if len(matches) >= self.max_results:
                     # the search stopped right after this match

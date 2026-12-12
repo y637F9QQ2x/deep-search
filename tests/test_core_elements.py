@@ -50,7 +50,7 @@ def test_byte_match_semantics():
         (Jump(0, 8), "[0-8]"),
         (Jump(10, None), "[10-]"),
         (Jump(0, None), "[-]"),
-        (Alternation(((ByteMatch(0x62), ByteMatch(0xB4)), (ByteMatch(0x56),))), "( 62 B4 | 56 )"),
+        (Alternation(((ByteMatch(0x8E), ByteMatch(0x03)), (ByteMatch(0xC5),))), "( 8E 03 | C5 )"),
     ],
 )
 def test_canonical_text(element, text):
@@ -116,10 +116,10 @@ def test_length_bounds():
 
 
 def test_format_and_iterate_and_validate():
-    elements = (ByteMatch(0xF4), Alternation(((ByteMatch(0x62), ByteMatch(0xB4)), (ByteMatch(0x56),))), Jump(1, 2),
-                ByteMatch(0x45))
-    assert format_elements(elements) == "F4 ( 62 B4 | 56 ) [1-2] 45"
-    assert [b.value for b in iter_bytes(elements)] == [0xF4, 0x62, 0xB4, 0x56, 0x45]
+    elements = (ByteMatch(0x6A), Alternation(((ByteMatch(0x8E), ByteMatch(0x03)), (ByteMatch(0xC5),))), Jump(1, 2),
+                ByteMatch(0x72))
+    assert format_elements(elements) == "6A ( 8E 03 | C5 ) [1-2] 72"
+    assert [b.value for b in iter_bytes(elements)] == [0x6A, 0x8E, 0x03, 0xC5, 0x72]
     assert Jump(1, 2).bounded and not Jump(1, None).bounded
     assert validate_elements(list(elements)) == elements
     with pytest.raises(ParseError):

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -18,19 +17,21 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 import binaryninja as bn
 
-from .core.errors import ParseError
+from .core.errors import NewerFormatError, ParseError
 from .core.matcher import Pattern
 from .core.models import NOWHERE, ByteHit, IlHit, Location
 from .core.query import (
     MAX_HIGHLIGHTS,
+    MAX_HISTORY,
     SCOPE_LABELS,
     SearchQuery,
+    StoredState,
     forget,
     highlights_from_json,
-    highlights_to_json,
     history_from_json,
-    history_to_json,
     remember,
+    state_from_json,
+    state_to_json,
 )
 from .core.report import MAX_REPORT_ROWS
 from .core.scanner import (
@@ -47,8 +48,13 @@ from .core.textutil import truncate
 
 TAG_TYPE_NAME = "Deep Search"
 TAG_ICON = "\U0001F50E"
-HISTORY_KEY = "deep_search.history"
-HIGHLIGHTS_KEY = "deep_search.highlights"
+# The view's state (history and highlight records) is one versioned document under STATE_KEY.  Earlier versions
+# kept the two lists under the LEGACY_* keys; they are read, carried over into STATE_KEY on its next write, and
+# removed once that write succeeded (see _load_state and _store_state).
+STATE_KEY = "deep_search.state"
+LEGACY_HISTORY_KEY = "deep_search.history"
+LEGACY_HIGHLIGHTS_KEY = "deep_search.highlights"
+NEWER_STATE_WARNED = "deep_search.newer_state_warned"  # session_data flag: the warning was logged for this view
 MAX_TAG_TEXT = 200
 MAX_IL_FUNCTIONS = 200_000
 MAX_LINES_PER_FUNCTION = 200_000
@@ -73,7 +79,7 @@ ProgressFunc = Callable[[int, int], None]
 CancelFunc = Callable[[], bool]
 StatusFunc = Callable[[str], None]
 
-# Serializes the load-modify-store of the metadata documents (history, highlight records) of a view:
+# Serializes the load-modify-store of the state document (history, highlight records) of a view:
 # two searches finishing at the same time must not lose each other's update.
 _METADATA_LOCK = threading.RLock()
 
@@ -110,8 +116,9 @@ def _say(status: Optional[StatusFunc], text: str) -> None:
 
 
 def view_name(bv: Any) -> str:
+    """The file name of ``bv`` without its directory (``/`` and ``\\`` separate directories on every OS)."""
     try:
-        name = os.path.basename(str(bv.file.filename))
+        name = str(bv.file.filename).replace("\\", "/").rsplit("/", 1)[-1]
     except Exception:
         name = ""
     return name or "binary view"
@@ -407,6 +414,22 @@ def _clip(ranges: Sequence[Range], low: int, high: int) -> List[Range]:
     return [(max(start, low), min(end, high)) for start, end in ranges if max(start, low) < min(end, high)]
 
 
+def _intersect(first: Sequence[Range], second: Sequence[Range]) -> List[Range]:
+    """The parts of the sorted, disjoint ranges ``first`` that lie inside the sorted, disjoint ranges ``second``."""
+    result: List[Range] = []
+    i = j = 0
+    while i < len(first) and j < len(second):
+        low = max(first[i][0], second[j][0])
+        high = min(first[i][1], second[j][1])
+        if low < high:
+            result.append((low, high))
+        if first[i][1] < second[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
 def find_adjacent(
     bv: Any,
     query: SearchQuery,
@@ -450,12 +473,22 @@ def find_adjacent(
             after = [begin for begin in matches_in(window, context + 2) if begin > address]
             return after[0] if after else None
         reach = pattern.max_length if pattern.max_length is not None else unbounded_overlap
-        low = min((start for start, _end in ranges), default=address)
+        # A match lies inside one part of the scope that can be read (the scanner never lets one cross the end
+        # of a range or of a mapped region), so the gaps between those parts are skipped, not walked through.
+        searchable = list(ranges) if readable is None else _intersect(ranges, readable)
+        low = min((start for start, _end in searchable), default=address)
         high = address
         size = FIND_WINDOW
         while high > low:
+            if _stop(cancelled):
+                return None
+            # no match starts at or past the end of the last searchable part that begins below ``high``
+            high = min(high, max((end for begin, end in searchable if begin < high), default=low))
+            if high <= low:
+                break
             start = max(low, high - size)
-            window = _clip(ranges, start - context, high + reach)
+            # the regex may look past the longest match (lookahead assertions, $): read that far too
+            window = _clip(ranges, start - context, high + reach + pattern.lookahead)
             limit = min(MAX_RESULTS_LIMIT, size + reach + context + 1)
             before = [begin for begin in matches_in(window, limit) if start <= begin < high]
             if before:
@@ -812,17 +845,21 @@ def ensure_tag_type(bv: Any) -> bool:
 
 
 def apply_tags(bv: Any, items: Sequence[Tuple[int, str]], max_tags: int,
-               status: Optional[StatusFunc] = None) -> Tuple[int, int]:
+               status: Optional[StatusFunc] = None, cancelled: Optional[CancelFunc] = None) -> Tuple[int, int]:
     """Add a tag for each ``(address, text)``; returns ``(added, already_present)``.
 
     Addresses inside a function get a function address tag, others a data
     tag.  A tag with the same text at the same address is not added twice.
+    ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL items; when it
+    returns True the tags added so far stay and no more are added.
     """
     if not items or max_tags <= 0 or not ensure_tag_type(bv):
         return 0, 0
     added = present = 0
     for index, (address, data) in enumerate(items):
         if added >= max_tags:
+            break
+        if index % CANCEL_CHECK_INTERVAL == 0 and _stop(cancelled):
             break
         if index % STATUS_INTERVAL == 0 and len(items) > STATUS_INTERVAL:
             _say(status, "tagging %d of %d..." % (index, len(items)))
@@ -872,27 +909,66 @@ def tag_groups(tags: Sequence[Tuple[int, Any]]) -> List[Tuple[str, int]]:
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
 
-def remove_tags(bv: Any, tags: Sequence[Tuple[int, Any]]) -> int:
-    """Remove the given ``(address, tag)`` user tags (function address tags or data tags); returns the count."""
-    removed = 0
-    for address, tag in tags:
-        done = False
-        for function in functions_containing(bv, address):
-            if any(existing is tag or existing == tag for existing in _safe_list(lambda: function.get_tags_at(address))):
-                try:
-                    function.remove_user_address_tag(address, tag)
-                    done = True
-                except Exception:
-                    pass
-                break
-        if not done:
+def _listed(tags: Iterable[Any], tag: Any) -> bool:
+    return any(existing is tag or existing == tag for existing in tags)
+
+
+def _remove_tag(bv: Any, address: int, tag: Any) -> bool:
+    """Remove one user tag where it is listed: an address tag of a function containing ``address``, a function tag
+    of the function starting there, or a data tag.  True only when it was listed there and its removal did not fail.
+    """
+    for function in functions_containing(bv, address):
+        if _listed(_safe_list(lambda: function.get_tags_at(address)), tag):
             try:
-                bv.remove_user_data_tag(address, tag)
-                done = True
+                function.remove_user_address_tag(address, tag)
             except Exception:
-                pass
-        removed += 1 if done else 0
-    return removed
+                return False
+            return True
+    try:
+        owner = bv.get_function_at(address)  # function tags are listed at the function's start
+    except Exception:
+        owner = None
+    if owner is not None and _listed(_safe_list(lambda: owner.get_function_tags()), tag):
+        try:
+            owner.remove_user_function_tag(tag)
+        except Exception:
+            return False
+        return True
+    if _listed(_safe_list(lambda: bv.get_tags_at(address)), tag):
+        try:
+            bv.remove_user_data_tag(address, tag)
+        except Exception:
+            return False
+        return True
+    return False
+
+
+def _remove_tag_list(bv: Any, tags: Sequence[Tuple[int, Any]], cancelled: Optional[CancelFunc],
+                     status: Optional[StatusFunc]) -> Tuple[int, int, bool]:
+    """``(removed, not removed, cancelled)`` after removing ``tags`` one by one (see :func:`remove_tags`)."""
+    removed = failed = 0
+    total = len(tags)
+    for index, (address, tag) in enumerate(tags):
+        if index % CANCEL_CHECK_INTERVAL == 0 and _stop(cancelled):
+            return removed, failed, True
+        if index and index % STATUS_INTERVAL == 0:
+            _say(status, "removing tag %d of %d..." % (index, total))
+        if _remove_tag(bv, address, tag):
+            removed += 1
+        else:
+            failed += 1
+    return removed, failed, False
+
+
+def remove_tags(bv: Any, tags: Sequence[Tuple[int, Any]], *, cancelled: Optional[CancelFunc] = None,
+                status: Optional[StatusFunc] = None) -> int:
+    """Remove the given ``(address, tag)`` user tags (function address tags, function tags or data tags).
+
+    Returns how many were removed: a tag counts only when it was found where
+    it is listed and its removal did not fail.  ``cancelled()`` is polled
+    every CANCEL_CHECK_INTERVAL tags.
+    """
+    return _remove_tag_list(bv, tags, cancelled, status)[0]
 
 
 def _highlight_color() -> Any:
@@ -927,13 +1003,24 @@ def instruction_start(function: Any, address: int) -> Optional[int]:
 
 
 def apply_highlights(bv: Any, addresses: Iterable[int], limit: int = MAX_HIGHLIGHTS,
-                     status: Optional[StatusFunc] = None) -> List[Tuple[int, int]]:
-    """Highlight the instructions containing ``addresses``; returns ``(function, instruction)`` pairs."""
+                     status: Optional[StatusFunc] = None,
+                     cancelled: Optional[CancelFunc] = None) -> List[Tuple[int, int]]:
+    """Highlight the instructions containing ``addresses``; returns the ``(function, instruction)`` pairs highlighted.
+
+    An instruction that already has a highlight (one the user set, or one of
+    an earlier search) is left as it is and not returned, so clearing the
+    plugin's highlights never removes a color it did not set.
+    ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL addresses; when it
+    returns True the pairs highlighted so far are returned.
+    """
     color = _highlight_color()
+    no_color = int(bn.HighlightStandardColor.NoHighlightColor)
     records: List[Tuple[int, int]] = []
     seen = set()
     for index, address in enumerate(addresses):
         if len(records) >= limit:
+            break
+        if index % CANCEL_CHECK_INTERVAL == 0 and _stop(cancelled):
             break
         if index and index % STATUS_INTERVAL == 0:
             _say(status, "highlighting match %d..." % index)
@@ -942,17 +1029,29 @@ def apply_highlights(bv: Any, addresses: Iterable[int], limit: int = MAX_HIGHLIG
             start = instruction_start(function, address)
             if function_start is None or start is None or (function_start, start) in seen:
                 continue
-            function.set_user_instr_highlight(start, color)
             seen.add((function_start, start))
+            try:
+                current = _color_value(function.get_instr_highlight(start))
+            except Exception:
+                current = None  # unknown: treated as highlighted, so it is not overwritten
+            if current != no_color:
+                continue  # already highlighted
+            function.set_user_instr_highlight(start, color)
             records.append((function_start, start))
     return records
 
 
-def clear_highlights(bv: Any, records: Iterable[Tuple[int, int]]) -> int:
-    """Remove highlights this plugin set, unless the user re-colored them since."""
+def _clear_highlight_list(bv: Any, records: Sequence[Tuple[int, int]], cancelled: Optional[CancelFunc],
+                          status: Optional[StatusFunc]) -> Tuple[int, List[Tuple[int, int]]]:
+    """``(cleared, records not processed because of a cancel)`` (see :func:`clear_highlights`)."""
     ours = int(_highlight_color())
     cleared = 0
-    for function_start, address in records:
+    total = len(records)
+    for index, (function_start, address) in enumerate(records):
+        if index % CANCEL_CHECK_INTERVAL == 0 and _stop(cancelled):
+            return cleared, list(records[index:])
+        if index and index % STATUS_INTERVAL == 0:
+            _say(status, "clearing highlight %d of %d..." % (index, total))
         try:
             function = bv.get_function_at(function_start)
             if function is None:
@@ -963,7 +1062,13 @@ def clear_highlights(bv: Any, records: Iterable[Tuple[int, int]]) -> int:
         except Exception:
             continue
         cleared += 1
-    return cleared
+    return cleared, []
+
+
+def clear_highlights(bv: Any, records: Iterable[Tuple[int, int]], *, cancelled: Optional[CancelFunc] = None,
+                     status: Optional[StatusFunc] = None) -> int:
+    """Remove highlights this plugin set, unless the user re-colored them since; returns how many were cleared."""
+    return _clear_highlight_list(bv, list(records), cancelled, status)[0]
 
 
 # --------------------------------------------------------------------------
@@ -976,81 +1081,207 @@ def _query_metadata(bv: Any, key: str) -> Any:
         return None
 
 
-def load_history(bv: Any) -> List[SearchQuery]:
-    raw = _query_metadata(bv, HISTORY_KEY)
-    if raw is None:
-        return []
+def _warn(text: str) -> None:
+    function = getattr(bn, "log_warn", None)
+    if function is None:
+        return
     try:
-        return history_from_json(raw)
-    except ParseError:
-        return []
+        function(text, "DeepSearch")
+    except TypeError:
+        function(text)
+    except Exception:
+        pass
 
 
-def save_history(bv: Any, history: Sequence[SearchQuery]) -> bool:
+@dataclass
+class _State:
+    """The state of a view as loaded: ``newer`` when STATE_KEY holds a newer format (then it must not be written);
+    ``legacy`` names the documents of earlier versions that were read into it."""
+
+    history: List[SearchQuery]
+    highlights: List[Tuple[int, int]]
+    newer: bool = False
+    legacy: Tuple[str, ...] = ()
+
+
+def _load_state(bv: Any) -> _State:
+    """The stored state of ``bv``; a missing or unreadable document gives an empty state.
+
+    The history and highlight records that earlier versions stored under the
+    LEGACY_* keys are merged in (after this version's own entries), so they
+    carry over on upgrade.  A legacy document of a newer format was never
+    written by Deep Search: it is neither read nor removed.
+    """
+    history: List[SearchQuery] = []
+    highlights: List[Tuple[int, int]] = []
+    raw = _query_metadata(bv, STATE_KEY)
+    if raw is not None:
+        try:
+            stored = state_from_json(raw)
+        except NewerFormatError:
+            return _State([], [], newer=True)
+        except ParseError:
+            stored = StoredState()  # corrupt: replaced by the next write
+        history, highlights = list(stored.history), list(stored.highlights)
+    legacy: List[str] = []
+    for key in (LEGACY_HISTORY_KEY, LEGACY_HIGHLIGHTS_KEY):
+        raw = _query_metadata(bv, key)
+        if raw is None:
+            continue
+        try:
+            if key == LEGACY_HISTORY_KEY:
+                history += [query for query in history_from_json(raw) if query not in history]
+            else:
+                highlights = sorted(set(highlights).union(highlights_from_json(raw)))
+        except NewerFormatError:
+            continue
+        except ParseError:
+            pass  # corrupt: nothing to carry over, removed with the others
+        legacy.append(key)
+    return _State(history[:MAX_HISTORY], highlights[:MAX_HIGHLIGHTS], legacy=tuple(legacy))
+
+
+def _store_state(bv: Any, state: _State, history: Sequence[SearchQuery],
+                 highlights: Iterable[Tuple[int, int]]) -> bool:
+    """Store ``history`` and ``highlights`` as the state of ``bv``; False when nothing was written.
+
+    A state of a newer format is left unchanged.  Once the new document is
+    stored, the legacy documents read into ``state`` are removed: their
+    entries are part of it now.
+    """
+    if state.newer:
+        return _keep_newer(bv)
     try:
-        bv.store_metadata(HISTORY_KEY, history_to_json(history))
+        bv.store_metadata(STATE_KEY, state_to_json(history, highlights))
     except Exception:
         return False
+    for key in state.legacy:
+        try:
+            bv.remove_metadata(key)
+        except Exception:
+            pass  # merged again (without duplicates) on the next load
     return True
 
 
-def add_to_history(bv: Any, query: SearchQuery, size: int) -> bool:
-    """Move ``query`` to the front of the stored history (at most ``size`` entries)."""
+def _keep_newer(bv: Any) -> bool:
+    """Log (once per view and session) that a newer Deep Search wrote the state, which stays unchanged; False."""
+    try:
+        session = bv.session_data
+        if session.get(NEWER_STATE_WARNED):
+            return False
+        session[NEWER_STATE_WARNED] = True
+    except Exception:
+        pass  # no session store: warn every time
+    _warn("Deep Search: the search history and highlight records stored in this database (metadata key '%s') were "
+          "written by a newer version of Deep Search; they are left unchanged. Update Deep Search to use them."
+          % STATE_KEY)
+    return False
+
+
+def state_is_newer(bv: Any) -> bool:
+    """True when a newer Deep Search wrote the stored state: this version reads none of it and changes none of it."""
+    return _load_state(bv).newer
+
+
+def load_history(bv: Any) -> List[SearchQuery]:
+    return _load_state(bv).history
+
+
+def save_history(bv: Any, history: Sequence[SearchQuery]) -> bool:
+    """Replace the stored history (the highlight records stay)."""
     with _METADATA_LOCK:
-        return save_history(bv, remember(load_history(bv), query, size))
+        state = _load_state(bv)
+        return _store_state(bv, state, history, state.highlights)
+
+
+def add_to_history(bv: Any, query: SearchQuery, size: int) -> bool:
+    """Move ``query`` to the front of the stored history (at most ``size`` entries).
+
+    A state written by a newer Deep Search is left unchanged (returns False).
+    """
+    with _METADATA_LOCK:
+        state = _load_state(bv)
+        return _store_state(bv, state, remember(state.history, query, size), state.highlights)
 
 
 def remove_from_history(bv: Any, query: Optional[SearchQuery] = None) -> bool:
-    """Drop ``query`` (or, with ``None``, every entry) from the stored history."""
+    """Drop ``query`` (or, with ``None``, every entry) from the stored history.
+
+    A state written by a newer Deep Search is left unchanged (returns False).
+    """
     with _METADATA_LOCK:
-        return save_history(bv, [] if query is None else forget(load_history(bv), query))
+        state = _load_state(bv)
+        return _store_state(bv, state, [] if query is None else forget(state.history, query), state.highlights)
 
 
 def load_highlight_records(bv: Any) -> List[Tuple[int, int]]:
-    raw = _query_metadata(bv, HIGHLIGHTS_KEY)
-    if raw is None:
-        return []
-    try:
-        return highlights_from_json(raw)
-    except ParseError:
-        return []
+    return _load_state(bv).highlights
 
 
 def remember_highlights(bv: Any, records: Iterable[Tuple[int, int]]) -> bool:
-    with _METADATA_LOCK:
-        merged = set(load_highlight_records(bv))
-        merged.update(records)
-        try:
-            bv.store_metadata(HIGHLIGHTS_KEY, highlights_to_json(sorted(merged)))
-        except Exception:
-            return False
-        return True
+    """Add ``records`` to the stored highlight records.
 
-
-def clear_annotations(bv: Any, label: Optional[str] = None) -> Tuple[int, int]:
-    """Remove the plugin's tags (only those of search ``label`` when given) and, for all, its highlights.
-
-    Returns ``(tags removed, highlights cleared)``.  Tags are removed one by
-    one as user actions inside one undo step; when they cannot be listed,
-    the whole tag type is removed instead.
+    A state written by a newer Deep Search is left unchanged (returns False).
     """
     with _METADATA_LOCK:
-        records = [] if label is not None else load_highlight_records(bv)
+        state = _load_state(bv)
+        merged = set(state.highlights)
+        merged.update(records)
+        return _store_state(bv, state, state.history, sorted(merged))
+
+
+@dataclass
+class ClearOutcome:
+    """What :func:`clear_plugin_annotations` did.
+
+    ``removed`` is -1 when the whole tag type was removed (its tags could
+    not be listed), ``failed`` counts listed tags that could not be removed,
+    and ``cancelled`` tells that the work stopped early on request.
+    """
+
+    removed: int = 0
+    cleared: int = 0
+    failed: int = 0
+    cancelled: bool = False
+
+
+def clear_plugin_annotations(bv: Any, label: Optional[str] = None, *, cancelled: Optional[CancelFunc] = None,
+                             status: Optional[StatusFunc] = None) -> ClearOutcome:
+    """Remove the plugin's tags (only those of search ``label`` when given) and, for all, its highlights.
+
+    Tags are removed one by one as user actions inside one undo step; when
+    they cannot be listed, the whole tag type is removed instead.
+    ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL tags or
+    highlights; on a cancel what was done stays (in the same undo step) and
+    the highlight records not processed yet stay stored, so a later clear
+    finds them.  Highlight records written by a newer Deep Search are left
+    as they are.
+    """
+    outcome = ClearOutcome()
+    with _METADATA_LOCK:
+        state = _load_state(bv)
+        records: List[Tuple[int, int]] = list(state.highlights) if label is None else []
         tags = plugin_tags(bv)
-        removed = cleared = 0
+        remaining: List[Tuple[int, int]] = list(records)
         with undo_group(bv):
             if tags is None:
                 if label is None and bv.get_tag_type(TAG_TYPE_NAME) is not None:
                     bv.remove_tag_type(TAG_TYPE_NAME)
-                    removed = -1  # unknown number
+                    outcome.removed = -1  # unknown number
             else:
                 chosen = [item for item in tags if label is None
                           or tag_search_label(str(getattr(item[1], "data", ""))) == label]
-                removed = remove_tags(bv, chosen)
-            cleared = clear_highlights(bv, records)
-        if records:
-            try:
-                bv.remove_metadata(HIGHLIGHTS_KEY)
-            except Exception:
-                pass
-        return removed, cleared
+                outcome.removed, outcome.failed, outcome.cancelled = _remove_tag_list(bv, chosen, cancelled, status)
+            if not outcome.cancelled:
+                outcome.cleared, remaining = _clear_highlight_list(bv, records, cancelled, status)
+                outcome.cancelled = bool(remaining)
+        if records and len(remaining) < len(records):
+            _store_state(bv, state, state.history, remaining)
+        return outcome
+
+
+def clear_annotations(bv: Any, label: Optional[str] = None, *, cancelled: Optional[CancelFunc] = None,
+                      status: Optional[StatusFunc] = None) -> Tuple[int, int]:
+    """``(tags removed, highlights cleared)`` of :func:`clear_plugin_annotations`."""
+    outcome = clear_plugin_annotations(bv, label, cancelled=cancelled, status=status)
+    return outcome.removed, outcome.cleared

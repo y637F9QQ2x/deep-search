@@ -312,6 +312,11 @@ class Settings:
         if key in self._values:
             return self._values[key]
         if key in self._schema:
+            # "aliases" lists deprecated keys of a renamed setting: a value stored under one of them (a user
+            # settings file written before the rename) is the setting's value until the new key is set
+            for alias in self._schema[key].get("aliases", ()):
+                if alias in self._values:
+                    return self._values[alias]
             return self._schema[key].get("default", fallback)
         return fallback
 
@@ -843,6 +848,7 @@ class Function:
         self._blocks: List[BasicBlock] = []
         self._highlights: Dict[int, HighlightColor] = {}
         self._address_tags: Dict[int, List[Tag]] = {}
+        self._function_tags: List[Tag] = []
         self.il: Dict[str, Any] = {}
         self.analysis_skipped = False
 
@@ -945,14 +951,27 @@ class Function:
 
     # -- tags --------------------------------------------------------------
     def add_tag(self, tag_type: str, data: str, addr: Optional[int] = None, auto: bool = False, arch: Any = None) -> None:
+        """An address tag at ``addr``, or (``addr`` is None) a function tag, as in the real API."""
         resolved = self._view.get_tag_type(tag_type)
         if resolved is None:
             return
         self._view._record_change()
-        self._address_tags.setdefault(-1 if addr is None else addr, []).append(Tag(resolved, data))
+        if addr is None:
+            self._function_tags.append(Tag(resolved, data))
+        else:
+            self._address_tags.setdefault(addr, []).append(Tag(resolved, data))
 
     def get_tags_at(self, addr: int, arch: Any = None, auto: Optional[bool] = None) -> List[Tag]:
+        """Address tags only: like the real API, function tags are not included."""
         return list(self._address_tags.get(addr, []))
+
+    def get_function_tags(self, auto: Optional[bool] = None, tag_type: Optional[str] = None) -> List[Tag]:
+        return [tag for tag in self._function_tags if tag_type is None or tag.type.name == tag_type]
+
+    def remove_user_function_tag(self, tag: Tag) -> None:
+        if tag in self._function_tags:
+            self._view._record_change()
+            self._function_tags.remove(tag)
 
     def remove_user_address_tag(self, addr: int, tag: Tag, arch: Any = None) -> None:
         tags = self._address_tags.get(addr, [])
@@ -969,6 +988,7 @@ class Function:
                 self._address_tags[addr] = kept
             else:
                 del self._address_tags[addr]
+        self._function_tags = [tag for tag in self._function_tags if tag.type.name != name]
 
     def __repr__(self) -> str:
         return "<func: %s @ %#x>" % (self._name, self.start)
@@ -1011,6 +1031,7 @@ class BinaryView:
         self._symbols: List[CoreSymbol] = []
         self._holes: List[Tuple[int, int]] = []
         self._metadata: Dict[str, Any] = {}
+        self._session_data: Dict[Any, Any] = {}
         self._comments: Dict[int, str] = {}
         self._tag_types: Dict[str, TagType] = {}
         self._data_tags: Dict[int, List[Tag]] = {}
@@ -1259,6 +1280,11 @@ class BinaryView:
     def metadata(self) -> Dict[str, Any]:
         return copy.deepcopy(self._metadata)
 
+    @property
+    def session_data(self) -> Dict[Any, Any]:
+        """Ephemeral per-view storage (a dict in the real API too); never saved with the database."""
+        return self._session_data
+
     # -- comments -------------------------------------------------------------
     def set_comment_at(self, addr: int, comment: str) -> None:
         self._record_change()
@@ -1280,14 +1306,15 @@ class BinaryView:
             self._data_tags,
             self._comments,
             self._metadata,
-            [(f._highlights, f._address_tags) for f in self._functions],
+            [(f._highlights, f._address_tags, f._function_tags) for f in self._functions],
         ))
 
     def _restore(self, state: Any) -> None:
         self._tag_types, self._data_tags, self._comments, self._metadata, functions = state
-        for function, (highlights, tags) in zip(self._functions, functions):
+        for function, (highlights, tags, function_tags) in zip(self._functions, functions):
             function._highlights = highlights
             function._address_tags = tags
+            function._function_tags = function_tags
 
     @contextlib.contextmanager
     def undoable_transaction(self) -> Iterator[None]:
@@ -1355,10 +1382,12 @@ class BinaryView:
                 del self._data_tags[addr]
 
     def _all_tag_refs(self) -> List[Tuple[int, Tag]]:
+        """Data, address and function tags; a function tag is listed at the function's start."""
         result = list(self.tags)
         for function in self._functions:
             for addr, tags in sorted(function._address_tags.items()):
                 result.extend((addr, tag) for tag in tags)
+            result.extend((function.start, tag) for tag in function._function_tags)
         return result
 
     @property
@@ -1373,11 +1402,12 @@ class BinaryView:
         return [(addr, tag) for addr, tags in sorted(self._data_tags.items()) for tag in tags]
 
     def all_tags(self) -> List[Tuple[int, str, str]]:
-        """Fake-only: ``(address, type name, data)`` of data and function address tags."""
+        """Fake-only: ``(address, type name, data)`` of data, function address and function tags."""
         result = [(addr, tag.type.name, tag.data) for addr, tag in self.tags]
         for function in self._functions:
             for addr, tags in function._address_tags.items():
                 result.extend((addr, tag.type.name, tag.data) for tag in tags)
+            result.extend((function.start, tag.type.name, tag.data) for tag in function._function_tags)
         return sorted(result)
 
     # -- reports ------------------------------------------------------------------

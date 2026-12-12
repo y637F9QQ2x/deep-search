@@ -208,6 +208,56 @@ def test_find_previous_widens_its_window(sample_view, monkeypatch):
     assert bn_adapter.find_adjacent(sample_view, query("01 01"), 0x402303, False) == 0x402301
 
 
+def sparse_view():
+    """Two small segments 2**40 bytes apart, with an MZ only in the low one."""
+    bv = binaryninja.BinaryView(b"\x00" * 0x1000, start=0x400000)
+    bv.add_segment(0x400000, 0x1000, RO)
+    bv.add_segment(0x400000 + 2**40, 0x1000, RO)  # nothing backs it: reads return no bytes
+    bv.write(0x400100, b"MZ")
+    return bv
+
+
+def counting_scan(monkeypatch):
+    calls = []
+    real = bn_adapter.scan
+
+    def scan(*args, **kwargs):
+        calls.append(1)
+        assert len(calls) < 50, "the gap between the segments was walked through"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter, "scan", scan)
+    return calls
+
+
+def test_find_previous_skips_the_gaps_between_ranges(monkeypatch):
+    # the window walked down 1 MiB per scan: about 2**20 scans for this gap, and a cancel was not polled there
+    bv = sparse_view()
+    calls = counting_scan(monkeypatch)
+    high = 0x400000 + 2**40 + 0x800
+    assert bn_adapter.find_adjacent(bv, query("4D 5A"), high, False) == 0x400100
+    assert len(calls) < 50
+    assert bn_adapter.find_wrapping(bv, query("4D 5A"), 0x400000, False) == (0x400100, True)  # restart at the end
+    assert bn_adapter.find_adjacent(bv, query("4D 5A", scope="view"), high, False) == 0x400100
+    calls.clear()
+    assert bn_adapter.find_adjacent(bv, query("4D 5A"), high, False, cancelled=lambda: True) is None
+    assert len(calls) <= 1
+
+
+def test_find_previous_sees_the_lookahead_past_the_cursor(sample_view):
+    sample_view.write(0x400080, b"A")
+    sample_view.write(0x400100, b"A")  # both are followed by at least eight zero bytes
+    ahead = query(r"A(?=\x00{8})", "regex")
+    assert bn_adapter.find_adjacent(sample_view, ahead, 0x400102, False) == 0x400100  # was 0x400080
+    bv = binaryninja.BinaryView(b"\x00" * 0x1000, start=0x400000)
+    bv.add_segment(0x400000, 0x1000, RO)
+    bv.write(0x400100, b"A\x00B")
+    not_ahead = query(r"A(?!\x00B)", "regex")
+    assert bn_adapter.find_adjacent(bv, not_ahead, 0x400101, False) is None  # was a false match at 0x400100
+    bv.write(0x400080, b"A")
+    assert bn_adapter.find_adjacent(bv, not_ahead, 0x400101, False) == 0x400080
+
+
 def test_find_with_lookbehind_and_anchors(sample_view):
     behind = query("(?<=H)ello", "regex")
     assert bn_adapter.find_adjacent(sample_view, behind, 0x401010, True) == 0x401011
@@ -434,6 +484,74 @@ def test_remove_tags_tolerates_failures(sample_view):
     sample_view.functions[0].remove_user_address_tag = refuse
     sample_view.remove_user_data_tag = refuse
     assert bn_adapter.remove_tags(sample_view, tags) == 0
+
+
+def test_function_tags_are_removed_and_tags_that_stay_are_not_counted(sample_view, monkeypatch):
+    bn_adapter.ensure_tag_type(sample_view)
+    check_mz = sample_view.functions[0]
+    check_mz.add_tag(bn_adapter.TAG_TYPE_NAME, "added by hand")  # a function tag, listed at the function start
+    bn_adapter.apply_tags(sample_view, [(0x400013, "hex 4D 5A (2 bytes)"), (0x401100, "hex 4D 5A (2 bytes)")], 10)
+    tags = bn_adapter.plugin_tags(sample_view)
+    assert sorted(address for address, _tag in tags) == [0x400010, 0x400013, 0x401100]
+    assert check_mz.get_tags_at(0x400010) == []  # like the real API: address tags only
+    # a listed tag that is no longer an address, function or data tag anywhere cannot be removed: it is not
+    # counted (the data-tag fallback used to count it although nothing was removed)
+    ghost = (0x401200, binaryninja.Tag(sample_view.get_tag_type(bn_adapter.TAG_TYPE_NAME), "gone"))
+    assert bn_adapter.remove_tags(sample_view, tags + [ghost]) == 3
+    assert sample_view.all_tags() == [] and check_mz.get_function_tags() == []
+    check_mz.add_tag(bn_adapter.TAG_TYPE_NAME, "again")
+    listed = bn_adapter.plugin_tags(sample_view)
+    monkeypatch.setattr(bn_adapter, "plugin_tags", lambda bv: listed + [ghost])
+    outcome = bn_adapter.clear_plugin_annotations(sample_view)
+    assert (outcome.removed, outcome.failed, outcome.cancelled) == (1, 1, False)
+    assert sample_view.all_tags() == []
+
+
+def test_tagging_and_highlighting_stop_when_cancelled(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "CANCEL_CHECK_INTERVAL", 4)
+    addresses = list(range(0x400010, 0x40001D))
+    polls = []
+
+    def after(count):
+        polls.clear()
+
+        def cancelled():
+            polls.append(1)
+            return len(polls) > count
+
+        return cancelled
+
+    added, present = bn_adapter.apply_tags(sample_view, [(a, "t") for a in addresses], 100, cancelled=after(2))
+    assert (added, present) == (8, 0) and len(sample_view.all_tags()) == 8  # polled at items 0, 4 and 8
+    records = bn_adapter.apply_highlights(sample_view, addresses, cancelled=after(2))
+    # items 0-7 cover the instructions at 0x400010, 0x400015 and 0x400017; 0x40001C was not reached
+    assert records == [(0x400010, 0x400010), (0x400010, 0x400015), (0x400010, 0x400017)]
+    assert sorted(sample_view.functions[0].highlights) == [start for _function, start in records]
+    assert bn_adapter.apply_tags(sample_view, [(0x401000, "u")], 10, cancelled=lambda: True) == (0, 0)
+
+
+def test_clearing_stops_when_cancelled_and_keeps_what_is_left(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "CANCEL_CHECK_INTERVAL", 1)
+    records = bn_adapter.apply_highlights(sample_view, [0x400010, 0x400015, 0x400017])
+    bn_adapter.remember_highlights(sample_view, records)
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 1  # after the first highlight
+
+    outcome = bn_adapter.clear_plugin_annotations(sample_view, cancelled=cancelled)
+    assert (outcome.removed, outcome.cleared, outcome.cancelled) == (0, 1, True)
+    assert bn_adapter.load_highlight_records(sample_view) == records[1:]
+    assert sorted(sample_view.functions[0].highlights) == [0x400015, 0x400017]
+    assert sample_view.undo_log[-2:] == ["begin", "commit"]
+    # cancelled before anything was done: the records stay as they were
+    bn_adapter.apply_tags(sample_view, [(0x401100, "x (2 bytes)")], 10)
+    outcome = bn_adapter.clear_plugin_annotations(sample_view, cancelled=lambda: True)
+    assert (outcome.removed, outcome.cleared, outcome.cancelled) == (0, 0, True)
+    assert bn_adapter.load_highlight_records(sample_view) == records[1:] and len(sample_view.all_tags()) == 1
+    assert bn_adapter.clear_annotations(sample_view) == (1, 2)
+    assert bn_adapter.load_highlight_records(sample_view) == []
 
 
 def test_history_helpers(sample_view):

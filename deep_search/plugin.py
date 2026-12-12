@@ -34,7 +34,7 @@ from .core.textutil import mark_position
 LOGGER_NAME = "DeepSearch"
 MENU = "Deep Search"
 
-SETTINGS_GROUP = "deepSearch"
+SETTINGS_GROUP = "deep_search"
 KEY_MAX_RESULTS = SETTINGS_GROUP + ".maxResults"
 KEY_TAG_RESULTS = SETTINGS_GROUP + ".tagResults"
 KEY_MAX_TAGS = SETTINGS_GROUP + ".maxTags"
@@ -42,6 +42,18 @@ KEY_HIGHLIGHT = SETTINGS_GROUP + ".highlightInstructions"
 KEY_UNBOUNDED_OVERLAP = SETTINGS_GROUP + ".unboundedOverlapKiB"
 KEY_HISTORY_SIZE = SETTINGS_GROUP + ".historySize"
 KEY_FIND_REFS = SETTINGS_GROUP + ".findReferences"
+
+# Earlier versions registered the same settings in the group "deepSearch".  Each key lists its old name under
+# "aliases" (Binary Ninja's property for renamed settings, "Array of deprecated setting key(s)"): a value the user
+# set under the old name is read for the new key, and Binary Ninja rewrites it under the new name, so no setting
+# is lost on upgrade.
+LEGACY_SETTINGS_GROUP = "deepSearch"
+
+
+def legacy_key(key: str) -> str:
+    """The name ``key`` had in earlier versions (``deep_search.maxResults`` -> ``deepSearch.maxResults``)."""
+    return LEGACY_SETTINGS_GROUP + key[len(SETTINGS_GROUP):]
+
 
 MAX_TAGS_LIMIT = 100_000
 MAX_OVERLAP_KIB = MAX_OVERLAP // 1024
@@ -56,6 +68,7 @@ SETTINGS = (
         "maxValue": MAX_RESULTS_LIMIT,
         "description": "A search stops after this many matches.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_MAX_RESULTS)],
     }),
     (KEY_TAG_RESULTS, {
         "title": "Tag results",
@@ -64,6 +77,7 @@ SETTINGS = (
         "description": "Add a 'Deep Search' tag at every match (up to 'Maximum tags per search'). "
                        "This is the switch that turns tagging on or off.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_TAG_RESULTS)],
     }),
     (KEY_MAX_TAGS, {
         "title": "Maximum tags per search",
@@ -73,6 +87,7 @@ SETTINGS = (
         "maxValue": MAX_TAGS_LIMIT,
         "description": "Only the first matches of a search get tags. To turn tagging off, clear 'Tag results'.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_MAX_TAGS)],
     }),
     (KEY_HIGHLIGHT, {
         "title": "Highlight matching instructions",
@@ -80,6 +95,7 @@ SETTINGS = (
         "default": False,
         "description": "Highlight (cyan) the instructions that contain a byte match or an IL text match.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_HIGHLIGHT)],
     }),
     (KEY_FIND_REFS, {
         "title": "Show references to matches",
@@ -88,6 +104,7 @@ SETTINGS = (
         "description": "List up to three code and data references to each byte match in the report and the "
                        "saved results.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_FIND_REFS)],
     }),
     (KEY_UNBOUNDED_OVERLAP, {
         "title": "Reach of open-ended patterns (KiB)",
@@ -95,10 +112,11 @@ SETTINGS = (
         "default": 64,
         "minValue": 1,
         "maxValue": MAX_OVERLAP_KIB,
-        "description": "Bytes are searched in 1 MiB blocks. A match of a pattern without a maximum length "
-                       "(unbounded jump [-], regex * or +) is found only if it ends within this many KiB after "
-                       "the block it starts in.",
+        "description": "Bytes are searched in blocks of 1 MiB, or of this reach when that is larger. A match of a "
+                       "pattern without a maximum length (unbounded jump [-], regex * or +) is found only if it "
+                       "ends within this many KiB after the block it starts in.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_UNBOUNDED_OVERLAP)],
     }),
     (KEY_HISTORY_SIZE, {
         "title": "Search history size",
@@ -109,6 +127,7 @@ SETTINGS = (
         "description": "Number of searches remembered per database for 'Repeat Last Search' and "
                        "'Search History'; 0 turns the history off.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_HISTORY_SIZE)],
     }),
 )
 
@@ -550,7 +569,9 @@ def ask_byte_query(
                 width=int(width_text),
                 endian=endian,
             )
-            query.compile()
+            # Checked without building a text string's forms (the UI thread must not compile long XOR or
+            # multi-encoding strings); the search task compiles the pattern once.
+            query.validate()
         except ParseError as exc:
             _message(error_text(TITLES[kind].lower(), pattern_text, exc) + _give_up_note(attempt), error=True)
             continue
@@ -718,18 +739,44 @@ def _store_history(bv: Any, query: SearchQuery, size: int) -> None:
     bn_adapter.add_to_history(bv, query, size)
 
 
+CANCELLED_ANNOTATION_NOTE = "Tags and highlights were not added because the search was cancelled."
+NEWER_STATE_HIGHLIGHT_NOTE = ("Instructions were not highlighted: the list of highlighted instructions in this database "
+                              "was written by a newer version of Deep Search, so new highlights could not be recorded "
+                              "and cleared later.")
+
+
+def _asked_to_stop(cancelled: Optional[Callable[[], bool]]) -> bool:
+    if cancelled is None:
+        return False
+    try:
+        return bool(cancelled())
+    except Exception:
+        return True
+
+
 def _annotate(bv: Any, items: Sequence[Tuple[int, str]], config: Config,
-              status: Optional[Callable[[str], None]] = None) -> List[str]:
-    """Tag and/or highlight the results as configured; returns report notes."""
+              status: Optional[Callable[[str], None]] = None,
+              cancelled: Optional[Callable[[], bool]] = None) -> List[str]:
+    """Tag and/or highlight the results as configured; returns report notes.
+
+    ``cancelled()`` is polled while tagging and highlighting; on a cancel the
+    work done so far stays (in the same undo step) and is noted.
+    """
     notes: List[str] = []
     tagging = config.tag_results and config.max_tags > 0
     if not items or not (tagging or config.highlight):
         return notes
+    if config.highlight and bn_adapter.state_is_newer(bv):
+        # the highlights could not be recorded, so Clear Tags and Highlights could never remove them
+        config = dataclasses.replace(config, highlight=False)
+        notes.append(NEWER_STATE_HIGHLIGHT_NOTE)
+        if not tagging:
+            return notes
     records: List[Tuple[int, int]] = []
     try:
         with bn_adapter.undo_group(bv):
             if tagging:
-                added, present = bn_adapter.apply_tags(bv, items, config.max_tags, status)
+                added, present = bn_adapter.apply_tags(bv, items, config.max_tags, status, cancelled)
                 note = "Added %d tag(s) of type '%s'." % (added, bn_adapter.TAG_TYPE_NAME)
                 if present:
                     note = note[:-1] + "; %d match(es) were already tagged by an earlier run of this search." % present
@@ -737,8 +784,12 @@ def _annotate(bv: Any, items: Sequence[Tuple[int, str]], config: Config,
                 if added >= config.max_tags and len(items) > added + present:
                     notes.append("Tagging stopped at the limit of %d tags (setting %s)." % (config.max_tags, KEY_MAX_TAGS))
             if config.highlight:
-                records = bn_adapter.apply_highlights(bv, [address for address, _text in items], status=status)
+                records = bn_adapter.apply_highlights(bv, [address for address, _text in items], status=status,
+                                                      cancelled=cancelled)
                 notes.append("Highlighted %d instruction(s)." % len(records))
+            if _asked_to_stop(cancelled):
+                notes.append("The search was cancelled while its matches were tagged or highlighted; the tags and "
+                             "highlights added until then were kept.")
     except Exception as exc:
         _log("error", "%s: annotating the results failed: %s\n%s" % (MENU, exc, traceback.format_exc()))
         notes.append("Annotating the results failed: %s" % exc)
@@ -785,9 +836,14 @@ def execute_byte_search(
         overlap_hint=" (setting %s)" % KEY_UNBOUNDED_OVERLAP,
     )
     label = query.label()
-    items = [(hit.address, bn_adapter.tag_text(label, hit.match.length)) for hit in outcome.hits
-             if hit.address is not None]
-    notes = _pattern_warnings(query) + list(outcome.notes) + _annotate(bv, items, config, status)
+    notes = _pattern_warnings(query) + list(outcome.notes)
+    if outcome.result.cancelled:
+        if outcome.hits and (config.highlight or (config.tag_results and config.max_tags > 0)):
+            notes.append(CANCELLED_ANNOTATION_NOTE)
+    else:
+        items = [(hit.address, bn_adapter.tag_text(label, hit.match.length)) for hit in outcome.hits
+                 if hit.address is not None]
+        notes += _annotate(bv, items, config, status, cancelled)
     title = report_title(bv, query)
     summary = byte_summary(title, label, outcome.scope, outcome.result, config.max_results)
     summary = dataclasses.replace(summary, notes=summary.notes + tuple(notes))
@@ -822,7 +878,12 @@ def execute_il_search(
     )
     label = query.label()
     tag = bn_adapter.il_tag_text(label)
-    notes = list(outcome.notes) + _annotate(bv, [(hit.address, tag) for hit in outcome.hits], config, status)
+    notes = list(outcome.notes)
+    if outcome.cancelled:
+        if outcome.hits and (config.highlight or (config.tag_results and config.max_tags > 0)):
+            notes.append(CANCELLED_ANNOTATION_NOTE)
+    else:
+        notes += _annotate(bv, [(hit.address, tag) for hit in outcome.hits], config, status, cancelled)
     title = report_title(bv, query)
     summary = il_summary(
         title,
@@ -956,14 +1017,79 @@ class FindTask(_Task):
                                                     self.query.label(), self.found))
 
 
+class ExportTask(_Task):
+    """Saves every result of a finished search (Save Last Results) in a background task."""
+
+    def __init__(self, bv: Any, last: LastSearch, path: str) -> None:
+        _Task.__init__(self, "saving the results of %s..." % last.query.label(40))
+        self.bv = bv
+        self.last = last
+        self.path = path
+        self.text: Optional[str] = None
+
+    def run(self) -> None:
+        last = self.last
+        outcome = last.outcome
+        try:
+            if last.query.is_byte_search:
+                text = _export(self.path, last.summary, len(outcome.hits), byte_hits=outcome.hits, query=last.query,
+                               scan=scan_json(outcome.result), group_names=outcome.pattern.group_names)
+            else:
+                text = _export(self.path, last.summary, len(outcome.hits), il_hits=outcome.hits, query=last.query,
+                               scan=outcome.counts())
+        except Exception as exc:
+            self._failed("saving of the results", exc)
+            return
+        self.text = text
+        _message(text + ".", error=text.startswith("Could not"))
+
+
+class ClearTask(_Task):
+    """Removes the plugin's tags (all, or those of search ``label``) and highlights in a cancellable task.
+
+    ``removed``, ``cleared`` and ``failed`` hold the counts when it is done
+    (``removed`` is -1 when the whole tag type was removed).
+    """
+
+    def __init__(self, bv: Any, label: Optional[str] = None) -> None:
+        _Task.__init__(self, "removing tags and highlights...")
+        self.bv = bv
+        self.label = label
+        self.removed = 0
+        self.cleared = 0
+        self.failed = 0
+        self.stopped = False
+        self.text: Optional[str] = None
+
+    def run(self) -> None:
+        try:
+            outcome = bn_adapter.clear_plugin_annotations(self.bv, self.label, cancelled=self._is_cancelled,
+                                                          status=self._set_progress)
+        except Exception as exc:
+            self._failed("removal of tags and highlights", exc)
+            return
+        self.removed, self.cleared, self.failed, self.stopped = (outcome.removed, outcome.cleared, outcome.failed,
+                                                                 outcome.cancelled)
+        removed_text = "the tag type with all its tags" if outcome.removed < 0 else "%d tag(s)" % outcome.removed
+        text = "Removed %s and cleared %d highlight(s)%s." % (removed_text, outcome.cleared,
+                                                              " (cancelled)" if outcome.cancelled else "")
+        if outcome.failed:
+            text += " %d tag(s) could not be removed." % outcome.failed
+        self.text = text
+        _message(text)
+
+
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
 def _latest(bv: Any, kind: Optional[str] = None, byte_search: bool = False) -> Optional[SearchQuery]:
-    queries = list(bn_adapter.load_history(bv))
+    """The most recent search (of ``kind``, or a byte search): this session's newest one first, then the history.
+
+    The stored history may lag behind this session (history turned off, or
+    the metadata could not be written), so the search kept in memory wins.
+    """
     last = last_results(bv)
-    if last is not None:
-        queries.append(last.query)
+    queries = ([last.query] if last is not None else []) + list(bn_adapter.load_history(bv))
     for query in queries:
         if kind is not None and query.kind != kind:
             continue
@@ -1145,8 +1271,11 @@ def cmd_history(bv: Any) -> Optional[SearchTask]:
     return start_search(bv, query)
 
 
-def cmd_save(bv: Any) -> Optional[str]:
-    """Save every result of the most recent search of this view (not only the reported rows)."""
+def cmd_save(bv: Any) -> Optional[ExportTask]:
+    """Save every result of the most recent search of this view (not only the reported rows).
+
+    The file name is asked for here; the file is written by the returned background task.
+    """
     last = last_results(bv)
     if last is None:
         _message("There are no results to save yet; run a search first.")
@@ -1157,19 +1286,16 @@ def cmd_save(bv: Any) -> Optional[str]:
         path = path.decode("utf-8", "replace")
     if not isinstance(path, str) or not path.strip():
         return None
-    outcome = last.outcome
-    if last.query.is_byte_search:
-        text = _export(path.strip(), last.summary, len(outcome.hits), byte_hits=outcome.hits, query=last.query,
-                       scan=scan_json(outcome.result), group_names=outcome.pattern.group_names)
-    else:
-        text = _export(path.strip(), last.summary, len(outcome.hits), il_hits=outcome.hits, query=last.query,
-                       scan=outcome.counts())
-    _message(text + ".", error=text.startswith("Could not"))
-    return text
+    task = ExportTask(bv, last, path.strip())
+    task.start()
+    return task
 
 
-def cmd_clear(bv: Any) -> Tuple[int, int]:
-    """Ask what to remove (everything or one search's tags), confirm, remove it and report the result."""
+def cmd_clear(bv: Any) -> Any:
+    """Ask what to remove (everything or one search's tags), confirm, then remove it in a background task.
+
+    Returns the started :class:`ClearTask` (which reports the result), or ``(0, 0)`` when nothing was removed.
+    """
     tags = bn_adapter.plugin_tags(bv)
     records = bn_adapter.load_highlight_records(bv)
     has_type = bv.get_tag_type(bn_adapter.TAG_TYPE_NAME) is not None
@@ -1196,10 +1322,9 @@ def cmd_clear(bv: Any) -> Tuple[int, int]:
     # removes the whole tag type, which is not guaranteed to be undoable.
     if not _confirm(question + ("" if tags is None else "\n\nUndo restores them.")):
         return 0, 0
-    removed, cleared = bn_adapter.clear_annotations(bv, label)
-    removed_text = "the tag type with all its tags" if removed < 0 else "%d tag(s)" % removed
-    _message("Removed %s and cleared %d highlight(s)." % (removed_text, cleared))
-    return removed, cleared
+    task = ClearTask(bv, label)
+    task.start()
+    return task
 
 
 # --------------------------------------------------------------------------

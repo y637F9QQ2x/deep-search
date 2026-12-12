@@ -442,20 +442,24 @@ def windowed_search(regex: "re.Pattern[bytes]", data: bytes, position: int, stop
 
     With ``reach`` (the most bytes a match and the assertions after it can
     span; ``None`` when unknown) each call covers SEARCH_WINDOW start
-    positions and sees ``reach`` bytes past them, and ``poll()`` runs between
-    the calls.  That is exact for a regex whose matches do not depend on
-    where the buffer ends (no ``$``, ``\\Z`` or lookahead).
+    positions, or ``reach`` of them when that is more, and sees ``reach``
+    bytes past them, and ``poll()`` runs between the calls.  That is exact
+    for a regex whose matches do not depend on where the buffer ends (no
+    ``$``, ``\\Z`` or lookahead), whatever the window; a window of at least
+    ``reach`` positions keeps the bytes a call reads at most twice the
+    positions it covers.
     """
     size = len(data)
     if reach is None:
         found = regex.search(data, position)
         return found if found is not None and found.start() < stop else None
+    span = max(SEARCH_WINDOW, reach)
     first = True
     while position < stop:
         if not first:
             poll()
         first = False
-        window_end = min(stop, position + SEARCH_WINDOW)
+        window_end = min(stop, position + span)
         found = regex.search(data, position, min(size, window_end + reach))
         if found is not None and found.start() < window_end:
             return found

@@ -153,6 +153,47 @@ def test_typed_xor_keys_are_not_ignored_silently():
     assert form.query == SearchQuery("string", "pass", variant="xor", xor_keys=(0x20, 0x20))
 
 
+def test_the_text_string_form_compiles_nothing_and_the_search_compiles_once(sample_view, monkeypatch):
+    # compiling 8000 characters with XOR keys 1-255 (2 million elements) on the UI thread froze it for seconds
+    import deep_search.core.pattern as pattern_module
+    import deep_search.core.query as query_module
+
+    real = pattern_module.compile_pattern
+    calls = []
+
+    def counting(text, kind, **options):
+        calls.append((len(text), kind, options.get("variant")))
+        return real("Hello", "string")  # any small pattern: the real compile of this text takes seconds
+
+    monkeypatch.setattr(pattern_module, "compile_pattern", counting)
+    monkeypatch.setattr(query_module, "compile_pattern", counting)
+    answer({"Pattern": "x" * 8000, VARIANT: 1, XOR: "1-255"})
+    form = plugin.ask_byte_query("string")
+    assert form.query == SearchQuery("string", "x" * 8000, variant="xor", xor_keys=(1, 255))
+    assert calls == []
+    task = plugin.start_search(sample_view, form.query)
+    assert task.error is None and calls == [(8000, "string", "xor")]
+    assert [hit.address for hit in task.outcome.hits] == [0x401010]
+
+
+def test_text_string_problems_reopen_the_form_with_the_problem_marked():
+    answer({"Pattern": "caf\u00e9"},
+           {"Pattern": "x", "Text encoding": plugin._index(plugin.ENCODING_CHOICES, "other"), OTHER: "nope_codec"},
+           {"Pattern": "x", "Text encoding": 0, "Ignore case": True, VARIANT: 2},
+           {"Pattern": "x" * 9000, "Ignore case": False, VARIANT: 1},
+           {"Pattern": "ok", VARIANT: 0})
+    form = plugin.ask_byte_query("string")
+    assert form.query == SearchQuery("string", "ok")
+    texts = [text for _title, text, _buttons, _icon in binaryninja.MESSAGES]
+    assert len(texts) == 4 and len(binaryninja.FORMS) == 5
+    assert texts[0].startswith("Invalid text string: character") and "cannot be encoded as ascii" in texts[0]
+    assert texts[0].endswith("At character 4: caf>>\u00e9")
+    assert "unknown encoding 'nope_codec'" in texts[1]
+    assert "ignore case cannot be combined with base64" in texts[2]
+    assert "too many variants" in texts[3]
+    assert binaryninja.FORMS[4][1][1].default == "x" * 9000  # each form shows what was typed
+
+
 def test_values_carried_over_from_the_last_search_are_no_conflict():
     template = SearchQuery("string", "pass", encoding="cp932", variant="xor", xor_keys=(1, 3))
     answer({"Text encoding": 0, VARIANT: 0})

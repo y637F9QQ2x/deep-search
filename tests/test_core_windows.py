@@ -95,6 +95,27 @@ def test_windows_poll_the_cancel_callback(monkeypatch):
     assert len(polls) == 5  # stopped after five windows instead of searching the whole buffer
 
 
+def test_windows_of_a_regex_with_a_long_reach_cover_that_reach():
+    # 64 KiB windows each searched up to the 8 MB reach again: 128 calls over 8 MiB (57 times one finditer)
+    pattern = compile_pattern(r"[\x01\x03]\x05.{0,8000000}\x02", "regex")
+    assert pattern.windowed and pattern.max_length == 8000003
+    data = bytearray(8 << 20)
+    data[5 << 20 : (5 << 20) + 2] = b"\x01\x05"
+    data[(5 << 20) + 100] = 0x02
+    data = bytes(data)
+    polls = []
+
+    def never():
+        polls.append(1)
+        return False
+
+    began = time.perf_counter()
+    spans = [(begin, end) for begin, end, _groups in pattern.iter_matches(data, cancelled=never)]
+    elapsed = time.perf_counter() - began
+    assert spans == finditer_spans(pattern, data) == [(5 << 20, (5 << 20) + 101)]
+    assert len(polls) <= 4 and elapsed < 30.0, (len(polls), elapsed)
+
+
 def test_a_bounded_repeat_stays_fast_where_an_unbounded_one_is_slow():
     data = b"\x20" * 200000
     began = time.perf_counter()
