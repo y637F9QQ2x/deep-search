@@ -1016,6 +1016,11 @@ class FileMetadata:
         self.session_id = next(_SESSIONS)
 
 
+class _AssociatedDataStore(dict):
+    """Stand-in for binaryninja.associateddatastore._AssociatedDataStore: a dict subclass (so it can be weakly
+    referenced, as the real one can)."""
+
+
 class BinaryView:
     """In-memory view backed by a bytearray starting at ``start``."""
 
@@ -1031,7 +1036,7 @@ class BinaryView:
         self._symbols: List[CoreSymbol] = []
         self._holes: List[Tuple[int, int]] = []
         self._metadata: Dict[str, Any] = {}
-        self._session_data: Dict[Any, Any] = {}
+        self._session_data: Dict[Any, Any] = _AssociatedDataStore()
         self._comments: Dict[int, str] = {}
         self._tag_types: Dict[str, TagType] = {}
         self._data_tags: Dict[int, List[Tag]] = {}
@@ -1282,7 +1287,11 @@ class BinaryView:
 
     @property
     def session_data(self) -> Dict[Any, Any]:
-        """Ephemeral per-view storage (a dict in the real API too); never saved with the database."""
+        """Ephemeral per-view storage; never saved with the database.
+
+        The real API returns a dict subclass (associateddatastore._AssociatedDataStore) that Binary Ninja drops
+        when it frees the view; replacing ``_session_data`` models that.
+        """
         return self._session_data
 
     # -- comments -------------------------------------------------------------

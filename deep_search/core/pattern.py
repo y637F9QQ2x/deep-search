@@ -46,7 +46,18 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .elements import Alternation, ByteMatch, Element, Jump, format_elements, length_bounds
 from .errors import ParseError
-from .matcher import Match, Pattern, Variant, compile_elements, compile_regex, first_bytes, group_label_map
+from .exact import element_count
+from .matcher import (
+    CancelFunc,
+    Match,
+    Pattern,
+    Variant,
+    check_cancelled,
+    compile_elements,
+    compile_regex,
+    first_bytes,
+    group_label_map,
+)
 from .reader import ByteReader
 from .textutil import printable
 
@@ -167,6 +178,9 @@ REGEX_LOOKAHEAD = 1024  # bytes read past the longest match of a regex, for (?=.
 MAX_ENCODING_NAMES = 16  # names in one encoding list
 MAX_ENCODING_TEXT = 256  # characters of an encoding list given as text
 MAX_VARIANT_BYTES = 1 << 21  # total size of the alternatives a text string may expand to
+# compile cost (see _compile_cost) the XOR forms of a text string may have together: as much as the longest XOR
+# search without ignore case, whose cost is its size in bytes
+MAX_VARIANT_COST = 1 << 21
 MAX_VALUE_CHARS = 80
 
 _SPACE = frozenset(b" \t\r\n\v\f")
@@ -788,6 +802,17 @@ def parse_xor_keys(keys: object) -> Tuple[int, int]:
     return low, high
 
 
+def _compile_cost(sequence: Tuple[Element, ...], size: int) -> int:
+    """How long ``sequence`` (``size`` bytes long at least) takes to compile, in literal bytes.
+
+    A literal byte is one element and costs 1.  Each element that ignore
+    case adds (a case alternation and its options) costs 2 more: ``[Aa]``
+    is 3 elements for 1 byte, and compiling it takes about as long as 5
+    literal bytes.  Without ignore case the cost is the size.
+    """
+    return 2 * element_count(sequence) - size
+
+
 def _string_plan(
     text: str,
     encodings: Sequence[str],
@@ -795,6 +820,7 @@ def _string_plan(
     variant: str,
     xor_keys: Tuple[int, int],
     null_terminated: bool,
+    cancelled: Optional[CancelFunc] = None,
 ) -> Tuple[List[Tuple[str, Tuple[Element, ...]]], List[Tuple[str, bytes]]]:
     """Check a text string and the size of all its forms without building any XOR or base64 form.
 
@@ -804,22 +830,30 @@ def _string_plan(
     ignore case with base64, and - before anything big is built - when the
     forms would together be longer than MAX_VARIANT_BYTES (the same total
     :func:`_compile_string` checks once they exist, so the accepted inputs
-    are the same).
+    are the same) or, for XOR forms, would together cost more than
+    MAX_VARIANT_COST to compile (:func:`_compile_cost`: with ignore case a
+    byte costs more).  ``cancelled()`` is polled between the encodings.
     """
     several = len(encodings) > 1
     capped = variant in ("plain", "xor")  # a XOR form is as long as its plain form
     plain: List[Tuple[str, Tuple[Element, ...]]] = []
     size = 0
+    cost = 0
     for name in encodings:
+        check_cancelled(cancelled)
         sequence = _encoded_sequence(text, name, ignore_case, null_terminated)
         if all(sequence != existing for _label, existing in plain):
             plain.append((name, sequence))
-            size += length_bounds(sequence)[0]
+            length = length_bounds(sequence)[0]
+            size += length
             if capped and size > MAX_VARIANT_BYTES:
                 raise ParseError(_TOO_MANY_VARIANTS)
+            if variant == "xor":
+                cost += _compile_cost(sequence, length)
     if variant == "xor":
         low, high = xor_keys
-        if size * (high - low + 1) > MAX_VARIANT_BYTES:
+        keys = high - low + 1
+        if size * keys > MAX_VARIANT_BYTES or cost * keys > MAX_VARIANT_COST:
             raise ParseError(_TOO_MANY_VARIANTS)
     if capped:
         return plain, []
@@ -854,16 +888,22 @@ def _string_variants(
     variant: str,
     xor_keys: Tuple[int, int],
     null_terminated: bool,
+    cancelled: Optional[CancelFunc] = None,
 ) -> List[Tuple[str, Tuple[Element, ...]]]:
-    """``(label, elements)`` of every alternative form of a text string, in matching order."""
+    """``(label, elements)`` of every alternative form of a text string, in matching order.
+
+    ``cancelled()`` is polled between the encodings and the XOR keys
+    (:class:`CompileCancelled` is raised when it asks to stop).
+    """
     several = len(encodings) > 1
-    plain, encoded = _string_plan(text, encodings, ignore_case, variant, xor_keys, null_terminated)
+    plain, encoded = _string_plan(text, encodings, ignore_case, variant, xor_keys, null_terminated, cancelled)
     if variant == "plain":
         return plain if several else [("", plain[0][1])]
     if variant == "xor":
         result: List[Tuple[str, Tuple[Element, ...]]] = []
         low, high = xor_keys
         for key in range(low, high + 1):
+            check_cancelled(cancelled)
             for name, sequence in plain:
                 label = "xor 0x%02x" % key + (" " + name if several else "")
                 result.append((label, tuple(_xor_element(element, key) for element in sequence)))
@@ -1148,8 +1188,13 @@ def pattern_from_elements(
     overlapping: bool = False,
     canonical: Optional[str] = None,
     variants: Sequence[Tuple[str, Sequence[Element]]] = (),
+    cancelled: Optional[CancelFunc] = None,
 ) -> Pattern:
-    """Compile already-parsed elements (checked against the span limit)."""
+    """Compile already-parsed elements (checked against the span limit).
+
+    ``cancelled()`` is polled between the steps and while the regex is
+    compiled (:class:`CompileCancelled` is raised when it asks to stop).
+    """
     elements = tuple(elements)
     if not elements:
         raise ParseError("empty pattern")
@@ -1158,11 +1203,9 @@ def pattern_from_elements(
         raise ParseError("the pattern can match an empty string")
     if low > MAX_SPAN or (high is not None and high > MAX_SPAN):
         raise ParseError("the pattern can span more than %d bytes" % MAX_SPAN)
-    regex = compile_regex(compile_elements(elements), re.DOTALL)
-    compiled = tuple(
-        Variant(label, compile_regex(compile_elements(items), re.DOTALL), first_bytes(tuple(items)))
-        for label, items in variants
-    )
+    check_cancelled(cancelled)
+    regex = compile_regex(compile_elements(elements), re.DOTALL, cancelled)
+    compiled = tuple(Variant(label, tuple(items), first_bytes(tuple(items))) for label, items in variants)
     return Pattern(
         kind=kind,
         source=source,
@@ -1193,12 +1236,14 @@ def _string_label(text: str, encodings: Sequence[str], ignore_case: bool, varian
 
 
 def _compile_string(text: str, encoding: Union[str, Sequence[str]], ignore_case: bool, overlapping: bool,
-                    variant: str, xor_keys: Tuple[int, int], null_terminated: bool) -> Pattern:
+                    variant: str, xor_keys: Tuple[int, int], null_terminated: bool,
+                    cancelled: Optional[CancelFunc] = None) -> Pattern:
     text = _check_text(text)
     encodings = normalize_encodings(encoding)
     # _string_variants checks the projected size first (_string_plan, shared with check_pattern); this
     # total of the built forms is only a safety net
-    forms = _string_variants(text, encodings, ignore_case, variant, xor_keys, null_terminated)
+    forms = _string_variants(text, encodings, ignore_case, variant, xor_keys, null_terminated, cancelled)
+    check_cancelled(cancelled)
     total = sum(length_bounds(items)[0] for _label, items in forms)
     if total > MAX_VARIANT_BYTES:  # pragma: no cover - _string_plan rejects these before they are built
         raise ParseError(_TOO_MANY_VARIANTS)
@@ -1208,7 +1253,8 @@ def _compile_string(text: str, encoding: Union[str, Sequence[str]], ignore_case:
         elements = (Alternation(tuple(items for _label, items in forms)),)
     labelled = [(label, items) for label, items in forms if label] if len(forms) > 1 else []
     label = _string_label(text, encodings, ignore_case, variant, xor_keys, null_terminated)
-    return pattern_from_elements(KIND_STRING, text, elements, overlapping, label, labelled)
+    check_cancelled(cancelled)
+    return pattern_from_elements(KIND_STRING, text, elements, overlapping, label, labelled, cancelled)
 
 
 def _compile_value(text: str, width: int, endian: str, overlapping: bool) -> Pattern:
@@ -1289,6 +1335,7 @@ def compile_pattern(
     null_terminated: bool = False,
     width: int = 4,
     endian: str = "little",
+    cancelled: Optional[CancelFunc] = None,
 ) -> Pattern:
     """Parse and compile ``text`` as a pattern of the given ``kind``.
 
@@ -1298,13 +1345,18 @@ def compile_pattern(
     (1, 2, 4 or 8 bytes) and ``endian`` (``little``, ``big``, ``both``) only to
     value patterns.  Raises :class:`ParseError` for any invalid input
     (:func:`check_pattern` finds the same problems more cheaply).
+
+    ``cancelled`` is an optional callback polled while a text string (the
+    kind whose XOR forms can take seconds to compile) is compiled; when it
+    returns True (or fails) :class:`CompileCancelled` is raised.  The
+    pattern compiled is the same with or without it.
     """
     name = _checked_kind(text, kind, ignore_case, overlapping, variant, null_terminated)
     if name == KIND_REGEX:
         return _compile_regex_pattern(text, ignore_case, overlapping)
     if name == KIND_STRING:
         keys = parse_xor_keys(xor_keys)
-        return _compile_string(text, encoding, ignore_case, overlapping, variant, keys, null_terminated)
+        return _compile_string(text, encoding, ignore_case, overlapping, variant, keys, null_terminated, cancelled)
     if ignore_case:
         raise ParseError("ignore_case applies only to string and regex patterns")
     if name == KIND_VALUE:

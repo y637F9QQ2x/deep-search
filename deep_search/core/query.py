@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .errors import NewerFormatError, ParseError
 from .matcher import Pattern
@@ -268,8 +268,12 @@ class SearchQuery:
     def is_byte_search(self) -> bool:
         return self.kind != KIND_IL
 
-    def compile(self) -> Pattern:
-        """The compiled pattern of a byte search."""
+    def compile(self, cancelled: Optional[Callable[[], bool]] = None) -> Pattern:
+        """The compiled pattern of a byte search.
+
+        ``cancelled`` is polled while a text string is compiled (see
+        :func:`compile_pattern`, which raises :class:`CompileCancelled`).
+        """
         if not self.is_byte_search:
             raise ParseError("an IL text query has no byte pattern")
         return compile_pattern(
@@ -283,6 +287,7 @@ class SearchQuery:
             null_terminated=self.null_terminated,
             width=self.width,
             endian=self.endian,
+            cancelled=cancelled,
         )
 
     def check(self) -> None:

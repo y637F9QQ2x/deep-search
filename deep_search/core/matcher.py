@@ -35,12 +35,14 @@ ends: the shortest jumps and the leftmost alternatives win).
 
 from __future__ import annotations
 
+import functools
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .elements import Alternation, ByteMatch, Element, Jump, length_bounds
-from .errors import ParseError
+from .errors import CompileCancelled, ParseError
 from .exact import Cancelled as _Cancelled
 from .exact import ExactPlan, backtrack_bound, element_count, has_nested_variable_jump
 
@@ -51,6 +53,7 @@ CANCEL_INTERVAL = 4096  # work steps between two polls of the cancel callback
 SEARCH_WINDOW = 1 << 16  # start positions one regex search call covers (patterns with a maximum length)
 BACKTRACK_FACTOR = 4  # the regex is used while its retries per start stay below this many steps per element
 BACKTRACK_SLACK = 256  # ... plus this many
+COMPILE_POLL_SECONDS = 0.05  # how often a cancellable compile_regex polls the cancel callback
 
 BytesLike = Union[bytes, bytearray, memoryview]
 CancelFunc = Callable[[], bool]
@@ -108,9 +111,17 @@ def _class_body(values: Sequence[int]) -> bytes:
 
 def byte_class(values: Sequence[int]) -> bytes:
     """The shortest regex matching exactly one byte from ``values``."""
-    accepted = sorted({value for value in values if isinstance(value, int) and 0 <= value <= 0xFF})
+    accepted = tuple(sorted({value for value in values if isinstance(value, int) and 0 <= value <= 0xFF}))
     if not accepted:
         raise ParseError("empty byte set")
+    return _byte_class(accepted)
+
+
+@functools.lru_cache(maxsize=4096)
+def _byte_class(accepted: Tuple[int, ...]) -> bytes:
+    """:func:`byte_class` of a sorted, non-empty tuple of byte values (memoised: a long text
+    string with ignore case and XOR repeats the same few hundred classes hundreds of thousands
+    of times)."""
     if len(accepted) == 256:
         return b"."
     if len(accepted) == 1:
@@ -168,8 +179,55 @@ def compile_elements(elements: Sequence[Element]) -> bytes:
     return b"".join(parts)
 
 
-def compile_regex(source: bytes, flags: int) -> "re.Pattern[bytes]":
-    """``re.compile`` that reports every failure as :class:`ParseError`."""
+def check_cancelled(cancelled: Optional[CancelFunc]) -> None:
+    """Raise :class:`CompileCancelled` when ``cancelled()`` asks to stop; a callback that fails counts as a request."""
+    if cancelled is None:
+        return
+    try:
+        stop = bool(cancelled())
+    except Exception:
+        stop = True  # a broken callback must not leave a compile running unattended
+    if stop:
+        raise CompileCancelled("cancelled while the pattern was compiled")
+
+
+def compile_regex(source: bytes, flags: int, cancelled: Optional[CancelFunc] = None) -> "re.Pattern[bytes]":
+    """``re.compile`` that reports every failure as :class:`ParseError`.
+
+    With a ``cancelled`` callback the compile runs on a helper thread while
+    the caller polls ``cancelled()`` every COMPILE_POLL_SECONDS: ``re.compile``
+    cannot be interrupted, and the regex of a long text string with XOR
+    keys takes seconds to compile.  On a cancel :class:`CompileCancelled`
+    is raised at once; the helper finishes on its own and its result is
+    dropped.  The regex returned is the same either way.
+    """
+    if cancelled is None:
+        return _compile_regex(source, flags)
+    check_cancelled(cancelled)
+    outcome: List[Any] = []
+    done = threading.Event()
+
+    def work() -> None:
+        try:
+            outcome.append((True, _compile_regex(source, flags)))
+        except BaseException as exc:  # handed to the waiting caller
+            outcome.append((False, exc))
+        finally:
+            done.set()
+
+    try:
+        threading.Thread(target=work, name="deep-search regex compile", daemon=True).start()
+    except RuntimeError:  # no thread can be started: compile here, without polling
+        return _compile_regex(source, flags)
+    while not done.wait(COMPILE_POLL_SECONDS):
+        check_cancelled(cancelled)
+    finished, value = outcome[0]
+    if not finished:
+        raise value
+    return value
+
+
+def _compile_regex(source: bytes, flags: int) -> "re.Pattern[bytes]":
     try:
         return re.compile(source, flags)
     except re.error as exc:
@@ -506,11 +564,21 @@ def _is_int(value: object) -> bool:
 
 @dataclass(frozen=True)
 class Variant:
-    """One alternative form of a text string (an XOR key, a base64 offset, ...)."""
+    """One alternative form of a text string (an XOR key, a base64 offset, ...).
+
+    ``elements`` is the form itself; its regular expression is compiled on
+    first use (:meth:`Pattern.variant_of` only needs the few forms a match
+    can start with, and compiling hundreds of forms up front would repeat
+    the work of compiling the whole pattern).
+    """
 
     label: str
-    regex: "re.Pattern[bytes]"
+    elements: Tuple[Element, ...]
     first: frozenset
+
+    @functools.cached_property
+    def regex(self) -> "re.Pattern[bytes]":
+        return compile_regex(compile_elements(self.elements), re.DOTALL)
 
 
 @dataclass(frozen=True)

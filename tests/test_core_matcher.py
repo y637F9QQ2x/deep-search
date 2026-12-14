@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import re
+import threading
 
 import pytest
 
 from deep_search.core.elements import Alternation, ByteMatch, Jump
-from deep_search.core.errors import ParseError
+from deep_search.core.errors import CompileCancelled, ParseError
 from deep_search.core.matcher import MAX_KEPT_BYTES, Match, Pattern, byte_class, compile_elements, compile_regex
 from deep_search.core.pattern import compile_pattern
 
@@ -82,6 +83,52 @@ def test_compile_regex_converts_unexpected_exceptions(monkeypatch):
     with pytest.raises(ParseError) as info:
         compile_regex(b"a", 0)
     assert "rejected" in str(info.value)
+
+
+def test_a_cancellable_regex_compile_returns_as_soon_as_it_is_cancelled(monkeypatch):
+    import deep_search.core.matcher as matcher
+
+    release = threading.Event()
+    real = matcher._compile_regex
+
+    def slow(source, flags):  # re.compile of a long text string's XOR forms takes seconds and cannot be interrupted
+        release.wait(60)
+        return real(source, flags)
+
+    monkeypatch.setattr(matcher, "_compile_regex", slow)
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 3
+
+    try:
+        with pytest.raises(CompileCancelled):
+            compile_regex(b"ab", 0, cancelled)  # without the poll this waits for the release
+        assert len(polls) == 4
+    finally:
+        release.set()
+    # not cancelled: the regex and the errors are those of the plain compile
+    assert compile_regex(b"ab", re.DOTALL, lambda: False).pattern == b"ab"
+    with pytest.raises(ParseError) as info:
+        compile_regex(b"ab(", 0, lambda: False)
+    assert info.value.position == 2
+    with pytest.raises(CompileCancelled):
+        compile_regex(b"ab", 0, lambda: True)  # asked before the compile starts
+
+
+def test_a_cancellable_regex_compile_runs_inline_when_no_thread_can_start(monkeypatch):
+    import deep_search.core.matcher as matcher
+
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(matcher.threading, "Thread", NoThread)
+    assert compile_regex(b"ab", 0, lambda: False).pattern == b"ab"
 
 
 def test_find_all_offsets_bytes_and_base():

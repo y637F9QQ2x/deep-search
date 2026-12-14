@@ -28,3 +28,7 @@ class ParseError(DeepSearchError, ValueError):
 
 class NewerFormatError(ParseError):
     """A stored document was written by a newer version of Deep Search (it must be kept, not overwritten)."""
+
+
+class CompileCancelled(DeepSearchError):
+    """Compiling a pattern stopped early because its cancel callback asked to stop (or failed)."""

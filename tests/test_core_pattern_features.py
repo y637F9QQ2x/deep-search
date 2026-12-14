@@ -9,9 +9,10 @@ import tracemalloc
 
 import pytest
 
+import deep_search.core.matcher as matcher_module
 import deep_search.core.pattern as pattern_module
 from deep_search.core.elements import Alternation, ByteMatch, format_elements, length_bounds
-from deep_search.core.errors import ParseError
+from deep_search.core.errors import CompileCancelled, DeepSearchError, ParseError
 from deep_search.core.matcher import Match
 from deep_search.core.pattern import (
     MAX_VARIANT_BYTES,
@@ -602,3 +603,79 @@ def test_string_elements_keeps_its_signature():
     assert string_elements("a", "ascii", null_terminated=True) == (B(0x61), B(0x00))
     both = string_elements("a", "ascii+utf16le")
     assert isinstance(both[0], Alternation)
+
+
+# --------------------------------------------------------------------------
+# compile cost of long XOR + ignore case strings
+# --------------------------------------------------------------------------
+def test_ignore_case_forms_count_against_the_variant_limit():
+    # "A" with ignore case is a choice of two bytes: 3 elements for 1 byte, which take about as long to compile as
+    # 5 literal bytes.  The byte total alone let "Ab" * 4000 with XOR keys 1-255 through, and compiling it took
+    # minutes with no way to cancel; counting 3 per byte still let "Ab" * 1370 through (25 s on Python 3.10).
+    keys = dict(variant="xor", xor_keys=(1, 255), ignore_case=True)
+    assert pattern_module._compile_cost(string_elements("A", ignore_case=True), 1) == 5
+    longest = pattern_module.MAX_VARIANT_COST // (5 * 255)
+    check_pattern("A" * longest, "string", **keys)
+    for check in (check_pattern, compile_pattern):
+        for text in ("A" * (longest + 1), "Ab" * 1370, "Ab" * 4000):
+            with pytest.raises(ParseError) as info:
+                check(text, "string", **keys)
+            assert "too many variants" in str(info.value)
+    # without ignore case elements and bytes are equal, so the byte limit decides as before
+    check_pattern("x" * (MAX_VARIANT_BYTES // 255), "string", variant="xor", xor_keys=(1, 255))
+
+
+def test_variant_regexes_are_compiled_only_when_a_match_needs_them():
+    pattern = compile_pattern("secret", "string", variant="xor", xor_keys=(1, 255))
+    assert len(pattern.variants) == 255
+    assert not any("regex" in vars(variant) for variant in pattern.variants)  # nothing compiled up front
+    found = pattern.find_all(b"..." + bytes(byte ^ 0x5A for byte in b"secret") + b"...")
+    assert [pattern.variant_of(match) for match in found] == ["xor 0x5a"]
+    assert [variant.label for variant in pattern.variants if "regex" in vars(variant)] == ["xor 0x5a"]
+
+
+def test_byte_classes_are_built_once_per_distinct_byte_set(monkeypatch):
+    matcher_module._byte_class.cache_clear()
+    calls = []
+    original = matcher_module._class_body
+
+    def counting(values):
+        calls.append(1)
+        return original(values)
+
+    monkeypatch.setattr(matcher_module, "_class_body", counting)
+    pattern = compile_pattern("Ab" * 20, "string", variant="xor", xor_keys=(1, 255), ignore_case=True)
+    assert len(pattern.variants) == 255
+    # 40 characters x 255 keys case classes, but only 128 distinct byte pairs {x, x ^ 0x20}
+    assert len(calls) <= 2 * 256, len(calls)
+    matcher_module._byte_class.cache_clear()
+
+
+def test_compiling_a_text_string_can_be_cancelled():
+    keys = dict(variant="xor", xor_keys=(1, 255), ignore_case=True)
+    with pytest.raises(CompileCancelled) as info:
+        compile_pattern("secret", "string", cancelled=lambda: True, **keys)
+    assert isinstance(info.value, DeepSearchError) and not isinstance(info.value, ParseError)
+    calls = []
+
+    def after(count):
+        def cancelled():
+            calls.append(1)
+            return len(calls) > count
+        return cancelled
+
+    # polled while the 255 XOR forms are built: it stops at the first poll that asks it to
+    with pytest.raises(CompileCancelled):
+        compile_pattern("secret", "string", cancelled=after(10), **keys)
+    assert len(calls) == 11
+    with pytest.raises(CompileCancelled):  # a callback that fails stops it too
+        compile_pattern("secret", "string", cancelled=lambda: 1 / 0, **keys)
+    # not cancelled: the pattern is the one compiled without a callback
+    calls.clear()
+    polled = compile_pattern("secret", "string", cancelled=after(1 << 30), **keys)
+    plain = compile_pattern("secret", "string", **keys)
+    assert len(calls) > 255
+    assert polled.regex.pattern == plain.regex.pattern and polled.canonical == plain.canonical
+    assert [variant.label for variant in polled.variants] == [variant.label for variant in plain.variants]
+    # the other kinds compile in a bounded, short time and do not poll
+    assert compile_pattern("4D 5A", "hex", cancelled=lambda: 1 / 0).min_length == 2

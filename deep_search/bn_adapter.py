@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 import binaryninja as bn
 
-from .core.errors import NewerFormatError, ParseError
+from .core.errors import CompileCancelled, NewerFormatError, ParseError
 from .core.matcher import Pattern
 from .core.models import NOWHERE, ByteHit, IlHit, Location
 from .core.query import (
@@ -82,6 +82,7 @@ StatusFunc = Callable[[str], None]
 # Serializes the load-modify-store of the state document (history, highlight records) of a view:
 # two searches finishing at the same time must not lose each other's update.
 _METADATA_LOCK = threading.RLock()
+UI_LOCK_TIMEOUT = 0.5  # seconds the main thread waits for _METADATA_LOCK before reporting busy
 
 
 # --------------------------------------------------------------------------
@@ -382,8 +383,17 @@ def run_byte_search(
     find_refs: bool = False,
     overlap_hint: str = "",
 ) -> ByteSearchOutcome:
-    """Compile ``query``, scan its scope and describe every match (location, variant, references)."""
-    pattern = query.compile()
+    """Compile ``query``, scan its scope and describe every match (location, variant, references).
+
+    ``cancelled()`` is polled while the pattern is compiled too; a search
+    cancelled then is reported like one cancelled before its first chunk:
+    nothing scanned, no matches.
+    """
+    scan_cancelled = cancelled
+    try:
+        pattern = query.compile(cancelled=cancelled)
+    except CompileCancelled:
+        pattern, scan_cancelled = _uncompiled_pattern(query), _always
     ranges, notes = scope_ranges(bv, query)
     raw = query.scope == "raw"
     source = raw_view(bv) if raw else bv
@@ -393,18 +403,30 @@ def run_byte_search(
         pattern,
         max_results=max_results,
         chunk_size=chunk_size,
-        cancelled=cancelled,
+        cancelled=scan_cancelled,
         progress=progress,
         unbounded_overlap=unbounded_overlap,
         readable=None if raw else mapped_ranges(bv),
         overlap_hint=overlap_hint,
     )
+    if scan_cancelled is _always:
+        result.cancelled = True  # also when the scope is empty and the scan polled nothing
     hits = _describe_hits(bv, pattern, result, raw, find_refs, cancelled, status)
     if raw:
         unmapped = sum(1 for hit in hits if hit.address is None)
         if unmapped:
             notes.append("%d match(es) lie in parts of the file that are not mapped into the view (no address)." % unmapped)
     return ByteSearchOutcome(query, pattern, result, hits, scope_label(query), notes)
+
+
+def _always() -> bool:
+    return True
+
+
+def _uncompiled_pattern(query: SearchQuery) -> Pattern:
+    """Stand-in for the pattern of a search cancelled while it was compiled: it is never searched with."""
+    return Pattern(kind=query.kind, source=query.text, regex=re.compile(b"(?!)"), min_length=1, max_length=1,
+                   canonical=query.label())
 
 
 # --------------------------------------------------------------------------
@@ -446,7 +468,10 @@ def find_adjacent(
     """
     if query.scope == "raw":
         raise ParseError("Find Next and Find Previous work on view addresses, not on raw file searches")
-    pattern = dataclasses.replace(query, overlapping=True).compile()
+    try:
+        pattern = dataclasses.replace(query, overlapping=True).compile(cancelled=cancelled)
+    except CompileCancelled:
+        return None
     ranges, _notes = scope_ranges(bv, query)
     readable = mapped_ranges(bv)
     read = make_reader(bv)
@@ -1009,17 +1034,29 @@ def apply_highlights(bv: Any, addresses: Iterable[int], limit: int = MAX_HIGHLIG
 
     An instruction that already has a highlight (one the user set, or one of
     an earlier search) is left as it is and not returned, so clearing the
-    plugin's highlights never removes a color it did not set.
-    ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL addresses; when it
-    returns True the pairs highlighted so far are returned.
+    plugin's highlights never removes a color it did not set.  At most
+    ``limit`` pairs are highlighted, also when one address lies in several
+    functions.  ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL
+    addresses; when it returns True the pairs highlighted so far are
+    returned.
+    """
+    return highlight_instructions(bv, addresses, limit, status, cancelled)[0]
+
+
+def highlight_instructions(bv: Any, addresses: Iterable[int], limit: int = MAX_HIGHLIGHTS,
+                           status: Optional[StatusFunc] = None,
+                           cancelled: Optional[CancelFunc] = None) -> Tuple[List[Tuple[int, int]], bool]:
+    """:func:`apply_highlights`, and whether the limit stopped it.
+
+    The flag is True only when an instruction that would have been
+    highlighted was left as it is because ``limit`` pairs were highlighted
+    already, never when every remaining instruction was highlighted before.
     """
     color = _highlight_color()
     no_color = int(bn.HighlightStandardColor.NoHighlightColor)
     records: List[Tuple[int, int]] = []
     seen = set()
     for index, address in enumerate(addresses):
-        if len(records) >= limit:
-            break
         if index % CANCEL_CHECK_INTERVAL == 0 and _stop(cancelled):
             break
         if index and index % STATUS_INTERVAL == 0:
@@ -1036,9 +1073,11 @@ def apply_highlights(bv: Any, addresses: Iterable[int], limit: int = MAX_HIGHLIG
                 current = None  # unknown: treated as highlighted, so it is not overwritten
             if current != no_color:
                 continue  # already highlighted
+            if len(records) >= limit:
+                return records, True
             function.set_user_instr_highlight(start, color)
             records.append((function_start, start))
-    return records
+    return records, False
 
 
 def _clear_highlight_list(bv: Any, records: Sequence[Tuple[int, int]], cancelled: Optional[CancelFunc],
@@ -1212,6 +1251,22 @@ def remove_from_history(bv: Any, query: Optional[SearchQuery] = None) -> bool:
     with _METADATA_LOCK:
         state = _load_state(bv)
         return _store_state(bv, state, [] if query is None else forget(state.history, query), state.highlights)
+
+
+@contextlib.contextmanager
+def state_lock(timeout: float) -> Iterator[bool]:
+    """Hold the stored-state lock for a main-thread change; yields False after ``timeout`` seconds.
+
+    A background task (a long Clear Tags and Highlights) can hold the lock
+    for minutes, and the main thread must not wait for it.  The lock is
+    reentrant, so the state functions called inside do not wait again.
+    """
+    locked = _METADATA_LOCK.acquire(timeout=max(0.0, timeout))
+    try:
+        yield locked
+    finally:
+        if locked:
+            _METADATA_LOCK.release()
 
 
 def load_highlight_records(bv: Any) -> List[Tuple[int, int]]:

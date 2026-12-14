@@ -6,6 +6,7 @@ import dataclasses
 import json
 import threading
 import traceback
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -344,7 +345,10 @@ class LastSearch:
 
 
 _RESULTS: "OrderedDict[Any, LastSearch]" = OrderedDict()
-_RESULTS_LOCK = threading.Lock()
+# reentrant: the finalizer that forgets a closed view's results can run during a garbage collection triggered
+# while this thread holds the lock
+_RESULTS_LOCK = threading.RLock()
+RESULTS_WATCH_KEY = "deep_search.resultsWatch"  # session_data entry: the key whose results go when the view closes
 
 
 def _view_key(bv: Any) -> Any:
@@ -359,6 +363,28 @@ def _view_key(bv: Any) -> Any:
         return ("id", id(bv), session)
 
 
+def _forget_results(key: Any) -> None:
+    with _RESULTS_LOCK:
+        _RESULTS.pop(key, None)
+
+
+def _forget_on_close(bv: Any, key: Any) -> None:
+    """Drop the results kept for ``key`` once Binary Ninja frees the view's session data (the view was closed).
+
+    Without this the results of a closed view (up to the whole scan output)
+    would stay in memory until MAX_REMEMBERED_VIEWS later views pushed them
+    out.  A session store that cannot be watched leaves only that limit.
+    """
+    try:
+        store = bv.session_data
+        if store.get(RESULTS_WATCH_KEY) == key:
+            return
+        weakref.finalize(store, _forget_results, key)
+        store[RESULTS_WATCH_KEY] = key
+    except Exception:
+        pass
+
+
 def _keep_results(bv: Any, last: LastSearch) -> None:
     with _RESULTS_LOCK:
         key = _view_key(bv)
@@ -366,6 +392,7 @@ def _keep_results(bv: Any, last: LastSearch) -> None:
         _RESULTS[key] = last
         while len(_RESULTS) > MAX_REMEMBERED_VIEWS:
             _RESULTS.popitem(last=False)
+    _forget_on_close(bv, key)
 
 
 def last_results(bv: Any) -> Optional[LastSearch]:
@@ -740,6 +767,8 @@ def _store_history(bv: Any, query: SearchQuery, size: int) -> None:
 
 
 CANCELLED_ANNOTATION_NOTE = "Tags and highlights were not added because the search was cancelled."
+HIGHLIGHT_LIMIT_NOTE = ("Highlighting stopped at the limit of %d recorded highlighted instructions in this database; "
+                        "run Clear Tags and Highlights to remove the earlier ones.")
 NEWER_STATE_HIGHLIGHT_NOTE = ("Instructions were not highlighted: the list of highlighted instructions in this database "
                               "was written by a newer version of Deep Search, so new highlights could not be recorded "
                               "and cleared later.")
@@ -784,9 +813,13 @@ def _annotate(bv: Any, items: Sequence[Tuple[int, str]], config: Config,
                 if added >= config.max_tags and len(items) > added + present:
                     notes.append("Tagging stopped at the limit of %d tags (setting %s)." % (config.max_tags, KEY_MAX_TAGS))
             if config.highlight:
-                records = bn_adapter.apply_highlights(bv, [address for address, _text in items], status=status,
-                                                      cancelled=cancelled)
+                # only as many new highlights as can still be recorded, so Clear Tags and Highlights finds them all
+                budget = max(0, bn_adapter.MAX_HIGHLIGHTS - len(bn_adapter.load_highlight_records(bv)))
+                records, limited = bn_adapter.highlight_instructions(
+                    bv, [address for address, _text in items], limit=budget, status=status, cancelled=cancelled)
                 notes.append("Highlighted %d instruction(s)." % len(records))
+                if limited:  # an instruction was left unhighlighted because of the limit
+                    notes.append(HIGHLIGHT_LIMIT_NOTE % bn_adapter.MAX_HIGHLIGHTS)
             if _asked_to_stop(cancelled):
                 notes.append("The search was cancelled while its matches were tagged or highlighted; the tags and "
                              "highlights added until then were kept.")
@@ -1235,6 +1268,10 @@ def _edit_and_run(bv: Any, query: SearchQuery) -> Optional[SearchTask]:
     return start_search(bv, form.query, form.export_path)
 
 
+HISTORY_BUSY_MESSAGE = ("The search history was not changed: a running Deep Search task (such as Clear Tags and "
+                        "Highlights) is updating this database's Deep Search records. Try again when it finishes.")
+
+
 def cmd_history(bv: Any) -> Optional[SearchTask]:
     history = bn_adapter.load_history(bv)
     if not history:
@@ -1250,7 +1287,11 @@ def cmd_history(bv: Any) -> Optional[SearchTask]:
     query = history[index]
     action = _choice(HISTORY_ACTIONS, action_field, "run")
     if action == "remove":
-        if bn_adapter.remove_from_history(bv, query):
+        with bn_adapter.state_lock(bn_adapter.UI_LOCK_TIMEOUT) as locked:
+            done = bn_adapter.remove_from_history(bv, query) if locked else None
+        if done is None:
+            _message(HISTORY_BUSY_MESSAGE, error=True)
+        elif done:
             left = len(history) - 1
             _message("Removed %s from the search history (%d search%s left)."
                      % (query.history_label(80), left, "" if left == 1 else "es"))
@@ -1260,7 +1301,11 @@ def cmd_history(bv: Any) -> Optional[SearchTask]:
         return None
     if action == "clear":
         if _confirm("Remove all %d searches from the history of this database?" % len(history)):
-            if bn_adapter.remove_from_history(bv):
+            with bn_adapter.state_lock(bn_adapter.UI_LOCK_TIMEOUT) as locked:
+                done = bn_adapter.remove_from_history(bv) if locked else None
+            if done is None:
+                _message(HISTORY_BUSY_MESSAGE, error=True)
+            elif done:
                 _message("The search history is empty now.")
             else:
                 _message("Could not clear the search history: the database metadata could not be written.",

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import gc
 import io
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -620,3 +622,158 @@ def test_legacy_zero_max_tags_still_disables_tagging(settings):
     assert dict(plugin.SETTINGS)[plugin.KEY_MAX_TAGS]["minValue"] == 1
     assert "clear 'Tag results'" in dict(plugin.SETTINGS)[plugin.KEY_MAX_TAGS]["description"]
     assert plugin.load_config().find_refs is True
+
+
+# --------------------------------------------------------------------------
+# highlight records, history edits during a clear, results of closed views
+# --------------------------------------------------------------------------
+CYAN = binaryninja.HighlightStandardColor.CyanHighlightColor
+
+
+def test_no_highlight_is_applied_that_cannot_be_recorded(sample_view, settings, monkeypatch):
+    import deep_search.core.query as query_module
+
+    monkeypatch.setattr(query_module, "MAX_HIGHLIGHTS", 2)
+    monkeypatch.setattr(bn_adapter, "MAX_HIGHLIGHTS", 2)
+    settings.set_bool(plugin.KEY_TAG_RESULTS, False)
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2), (3, 4)])  # the record list is full
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"))
+    records = bn_adapter.load_highlight_records(sample_view)
+    ours = [(function.start, address) for function in sample_view.functions
+            for address, color in function.highlights.items() if getattr(color, "color", color) == CYAN]
+    # every highlight the search set is recorded, so Clear Tags and Highlights can remove it
+    assert all(record in records for record in ours), (ours, records)
+    assert ours == [] and records == [(1, 2), (3, 4)]
+    markdown = sample_view.reports[-1][1]
+    assert "Highlighted 0 instruction" in markdown and "limit of 2 recorded highlighted" in markdown
+
+
+def test_highlights_stop_at_the_remaining_record_budget(sample_view, settings, monkeypatch):
+    import deep_search.core.query as query_module
+
+    monkeypatch.setattr(query_module, "MAX_HIGHLIGHTS", 2)
+    monkeypatch.setattr(bn_adapter, "MAX_HIGHLIGHTS", 2)
+    settings.set_bool(plugin.KEY_TAG_RESULTS, False)
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"))
+    assert bn_adapter.load_highlight_records(sample_view) == [(1, 2), (0x400010, 0x400010)]
+    assert sample_view.functions[0].get_instr_highlight(0x400010).color == CYAN
+
+
+def _hold_metadata_lock():
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with bn_adapter._METADATA_LOCK:
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(5)
+    return holder, release
+
+
+def test_history_edits_do_not_wait_for_a_running_clear(sample_view, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "UI_LOCK_TIMEOUT", 0.05)
+    query = SearchQuery("hex", "4D 5A")
+    bn_adapter.add_to_history(sample_view, query, 5)
+    holder, release = _hold_metadata_lock()  # a background clear holds the state lock for a long time
+    try:
+        for action in (2, 3):  # remove it, clear the whole history (confirmed)
+            answer({"Search": 0, "Action": action})
+            if action == 3:
+                binaryninja.MESSAGE_RESPONSES.append(YES)
+            worker = threading.Thread(target=plugin.cmd_history, args=(sample_view,), daemon=True)
+            worker.start()
+            worker.join(10)
+            assert not worker.is_alive(), "the main thread waited for the clear"
+            assert last_message() == plugin.HISTORY_BUSY_MESSAGE
+            assert bn_adapter.load_history(sample_view) == [query]
+    finally:
+        release.set()
+        holder.join(5)
+    with bn_adapter.state_lock(0.05) as locked:
+        assert locked and bn_adapter.remove_from_history(sample_view, query) is True
+    assert bn_adapter.load_history(sample_view) == []
+
+
+def test_results_of_a_closed_view_are_released(sample_view):
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    key = plugin._view_key(sample_view)
+    assert plugin.last_results(sample_view) is not None and key in plugin._RESULTS
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D"), show=False)  # watched once per view
+    # Binary Ninja drops the view's session data store when it frees the view
+    sample_view._session_data = type(sample_view._session_data)()
+    gc.collect()
+    assert key not in plugin._RESULTS
+
+
+def test_results_are_kept_when_the_session_store_cannot_be_watched(sample_view):
+    sample_view._session_data = {}  # a plain dict cannot be weakly referenced
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    assert plugin.last_results(sample_view) is not None
+
+
+def test_highlights_stop_at_the_budget_when_an_address_lies_in_several_functions(sample_view, settings, monkeypatch):
+    import deep_search.core.query as query_module
+
+    # a second function shares check_mz's first instruction (0x400010), so one match is two instructions
+    shared = [(bytes.fromhex("66 81 39 4D 5A"), "cmp     word [ecx], 0x5a4d")]
+    other = sample_view.add_function(0x400800, [(0x400010, shared)], name="overlapping")
+    check_mz = sample_view.functions[0]
+    assert {function.start for function in sample_view.get_functions_containing(0x400013)} == {0x400010, 0x400800}
+    records, limited = bn_adapter.highlight_instructions(sample_view, [0x400013], limit=1)
+    assert len(records) == 1 and limited
+    assert len(check_mz.highlights) + len(other.highlights) == 1  # the second instruction is not highlighted
+    assert bn_adapter.apply_highlights(sample_view, [0x400013], limit=1) == [(0x400800, 0x400010)]
+    bn_adapter.clear_highlights(sample_view, records + [(0x400800, 0x400010)])
+    # through a search: one record left, so exactly one instruction is highlighted, and it is recorded
+    monkeypatch.setattr(query_module, "MAX_HIGHLIGHTS", 2)
+    monkeypatch.setattr(bn_adapter, "MAX_HIGHLIGHTS", 2)
+    settings.set_bool(plugin.KEY_TAG_RESULTS, False)
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"))
+    ours = [(function.start, address) for function in sample_view.functions
+            for address, color in function.highlights.items() if getattr(color, "color", color) == CYAN]
+    records = bn_adapter.load_highlight_records(sample_view)
+    assert len(ours) == 1 and records == sorted([(1, 2)] + ours)
+    markdown = sample_view.reports[-1][1]
+    assert "Highlighted 1 instruction" in markdown and "limit of 2 recorded highlighted" in markdown
+
+
+def test_the_highlight_limit_note_appears_only_when_the_limit_left_something_out(sample_view, settings, monkeypatch):
+    import deep_search.core.query as query_module
+
+    monkeypatch.setattr(query_module, "MAX_HIGHLIGHTS", 2)
+    monkeypatch.setattr(bn_adapter, "MAX_HIGHLIGHTS", 2)
+    settings.set_bool(plugin.KEY_TAG_RESULTS, False)
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    # exactly as many new highlights as records left: nothing was cut
+    assert bn_adapter.remember_highlights(sample_view, [(1, 2)])
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"))
+    markdown = sample_view.reports[-1][1]
+    assert "Highlighted 1 instruction" in markdown and "recorded highlighted" not in markdown
+    # the record list is full, but every match is highlighted already: nothing was cut either
+    assert len(bn_adapter.load_highlight_records(sample_view)) == 2
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"))
+    markdown = sample_view.reports[-1][1]
+    assert "Highlighted 0 instruction" in markdown and "recorded highlighted" not in markdown
+
+
+def test_a_search_cancelled_while_its_text_string_compiles_is_reported_as_cancelled(sample_view):
+    query = SearchQuery("string", "Hello World", variant="xor", xor_keys=(1, 255), ignore_case=True)
+    outcome = plugin.execute_byte_search(sample_view, query, cancelled=lambda: True)
+    assert outcome.result.cancelled and outcome.hits == [] and outcome.result.bytes_scanned == 0
+    assert outcome.pattern.group_names == () and sample_view.reports
+    assert bn_adapter.load_history(sample_view) == [query]
+    # not cancelled, the same search finds the text (XOR key 0 is not searched, so XOR it first)
+    data = bytes(byte ^ 0x20 for byte in b"Hello World")
+    sample_view.write(0x402200, data)
+    found = plugin.execute_byte_search(sample_view, query, cancelled=lambda: False, show=False)
+    assert 0x402200 in [hit.address for hit in found.hits]
+    assert bn_adapter.find_adjacent(sample_view, query, 0x400000, True, cancelled=lambda: True) is None
+    assert bn_adapter.find_adjacent(sample_view, query, 0x400000, True, cancelled=lambda: False) is not None
