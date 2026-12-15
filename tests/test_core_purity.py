@@ -211,9 +211,10 @@ def test_pyproject_configures_only_the_tools_and_enforces_coverage():
     assert 'source = ["deep_search/core"]' in lines and "branch = true" in lines
 
 
-def test_ci_runs_three_systems_and_python_3_10_to_3_13():
+def test_ci_runs_ubuntu_and_windows_on_python_3_10_to_3_13():
     ci = read_text(os.path.join(".github", "workflows", "ci.yml"))
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     assert "python -m coverage run -m pytest" in ci and "python -m coverage report" in ci
