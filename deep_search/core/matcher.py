@@ -12,7 +12,7 @@ bytes regular expression built only from ``\\xNN`` escapes:
 * an alternation becomes a non-capturing group ``(?:...|...)``.
 
 That regex is the reference for what a pattern matches, but it is only
-used to search when its backtracking is bounded.  Three engines exist:
+used to search when its backtracking is bounded.  Four engines exist:
 
 * **regex** - for patterns without variable jumps whose alternations cannot
   make the regex retry much (:func:`exact.backtrack_bound`); every search
@@ -28,8 +28,12 @@ used to search when its backtracking is bounded.  Three engines exist:
   the nesting depth for the regex), alternations whose retries multiply,
   and top-level jumps the join cannot take.  Big-integer bit sets give the
   viable start positions in time linear in the data.
+* **delta** (:class:`delta.DeltaPlan`) - for an alternation of many fixed
+  byte strings of one length that share few XOR deltas (the single-byte
+  XOR forms of a text string): one substring search per distinct delta
+  over the delta of the data finds every alternative at once.
 
-All three report exactly the matches the regex would (same starts, same
+All four report exactly the matches the regex would (same starts, same
 ends: the shortest jumps and the leftmost alternatives win).
 """
 
@@ -41,6 +45,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+from .delta import DeltaPlan
 from .elements import Alternation, ByteMatch, Element, Jump, length_bounds
 from .errors import CompileCancelled, ParseError
 from .exact import Cancelled as _Cancelled
@@ -538,11 +543,14 @@ def _has_variable_jump(elements: Sequence[Element]) -> bool:
     return any(isinstance(element, Jump) and element.low != element.high for element in elements)
 
 
-def choose_plan(elements: Sequence[Element]) -> Union[None, _JoinPlan, ExactPlan]:
-    """The engine for ``elements``: ``None`` for the regex, else a join or an exact plan (see the module notes)."""
+def choose_plan(elements: Sequence[Element]) -> Union[None, _JoinPlan, ExactPlan, DeltaPlan]:
+    """The engine for ``elements``: ``None`` for the regex, else a join, exact or delta plan (see the module notes)."""
     elements = tuple(elements)
     if not elements:
         return None
+    delta = DeltaPlan.build(elements)
+    if delta is not None:
+        return delta
     if has_nested_variable_jump(elements):
         return ExactPlan(elements)
     join = _JoinPlan.build(elements)
@@ -622,7 +630,7 @@ class Pattern:
     group_names: Tuple[Optional[str], ...] = ()
     variants: Tuple[Variant, ...] = ()
     end_sensitive: bool = False
-    plan: Union[None, _JoinPlan, ExactPlan] = field(default=None, init=False, compare=False, repr=False)
+    plan: Union[None, _JoinPlan, ExactPlan, DeltaPlan] = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.elements is not None:
@@ -643,9 +651,11 @@ class Pattern:
 
     @property
     def engine(self) -> str:
-        """``"regex"``, ``"join"`` or ``"exact"``: what searches this pattern."""
+        """``"regex"``, ``"join"``, ``"exact"`` or ``"delta"``: what searches this pattern."""
         if isinstance(self.plan, _JoinPlan):
             return "join"
+        if isinstance(self.plan, DeltaPlan):
+            return "delta"
         return "regex" if self.plan is None else "exact"
 
     @property

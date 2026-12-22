@@ -499,6 +499,28 @@ class CheckboxField(_InputField):
         return bool(self.default)
 
 
+def _encode_like_the_core(fields: Sequence[Any], title: str) -> None:
+    """Encode a form as Binary Ninja's interaction.py does before showing it.
+
+    Prompts, labels and pre-filled text go through ``cstr`` (UTF-8), choice
+    labels through ``.encode('charmap')`` (Latin-1); both raise
+    UnicodeEncodeError on text they cannot carry.
+    """
+    str(title).encode("utf-8")
+    for item in fields:
+        if isinstance(item, str):
+            item.encode("utf-8")
+            continue
+        if not isinstance(item, _InputField):
+            continue
+        str(item.prompt).encode("utf-8")
+        if isinstance(item, ChoiceField):
+            for choice in item.choices:
+                str(choice).encode("charmap")
+        elif isinstance(item, TextLineField) and isinstance(item.default, str):
+            item.default.encode("utf-8")
+
+
 def get_form_input(fields: Sequence[Any], title: str) -> bool:
     """Answer from FORM_RESPONSES: ``None`` cancels, a dict maps prompts to results.
 
@@ -506,6 +528,7 @@ def get_form_input(fields: Sequence[Any], title: str) -> bool:
     Unknown prompts raise KeyError so tests cannot silently mistype them.
     """
     FORMS.append((title, list(fields)))
+    _encode_like_the_core(fields, title)
     if not FORM_RESPONSES:
         return False
     response = FORM_RESPONSES.pop(0)
@@ -522,6 +545,8 @@ def get_form_input(fields: Sequence[Any], title: str) -> bool:
 
 def get_choice_input(prompt: str, title: str, choices: List[str]) -> Optional[int]:
     CHOICES.append((prompt, title, list(choices)))
+    for choice in choices:
+        str(choice).encode("charmap")  # as Binary Ninja's get_choice_input does
     return CHOICE_RESPONSES.pop(0) if CHOICE_RESPONSES else None
 
 

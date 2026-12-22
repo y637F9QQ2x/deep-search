@@ -45,7 +45,7 @@ from .pattern import (
     parse_xor_keys,
 )
 from .text_search import MATCH_MODES, MAX_QUERY_CHARS, line_matcher
-from .textutil import printable, truncate
+from .textutil import has_lone_surrogate, printable, truncate
 
 KIND_IL = "il"
 QUERY_KINDS = KINDS + (KIND_IL,)
@@ -198,6 +198,8 @@ class SearchQuery:
         limit = MAX_QUERY_CHARS if kind == KIND_IL else MAX_PATTERN_CHARS
         if len(self.text) > limit:
             raise ParseError("query text longer than %d characters" % limit)
+        if has_lone_surrogate(self.text):  # cannot be typed, encoded or shown; a stored entry stays kept as unread
+            raise ParseError("query text contains a lone surrogate code point")
         if not all(isinstance(flag, bool) for flag in (self.ignore_case, self.overlapping, self.null_terminated)):
             raise ParseError("ignore_case, overlapping and null_terminated must be booleans")
         # Options that do not apply to this kind are reset, so equivalent searches compare equal.
@@ -260,6 +262,8 @@ class SearchQuery:
             object.__setattr__(self, "il_range", _address_range(self.il_range, "this IL search needs an address range"))
         if not isinstance(self.function_filter, str) or len(self.function_filter) > MAX_FUNCTION_FILTER:
             raise ParseError("the function name filter must be text of at most %d characters" % MAX_FUNCTION_FILTER)
+        if has_lone_surrogate(self.function_filter):
+            raise ParseError("the function name filter contains a lone surrogate code point")
         object.__setattr__(self, "function_filter", self.function_filter.strip())
         object.__setattr__(self, "overlapping", False)
         object.__setattr__(self, "scope", "segments")

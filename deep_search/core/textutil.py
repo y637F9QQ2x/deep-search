@@ -8,6 +8,30 @@ def printable(text: str) -> str:
     return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
 
 
+def latin1_label(text: str) -> str:
+    """``text`` with every character above U+00FF written as a Python escape (``\\u30d1``).
+
+    Binary Ninja encodes the labels of a choice list with the ``charmap``
+    (Latin-1) codec, which fails on any other character, so a label built
+    from stored or binary-derived text (a remembered Japanese text search, a
+    function name) must not carry one.
+    """
+    return "".join(char if ord(char) <= 0xFF else char.encode("unicode_escape").decode("ascii") for char in text)
+
+
+def has_lone_surrogate(text: str) -> bool:
+    """True when ``text`` holds a surrogate code point, which no UTF-8 text can carry."""
+    return any(0xD800 <= ord(char) < 0xE000 for char in text)
+
+
+def utf8_safe(text: str) -> str:
+    """``text`` with every lone surrogate written as a ``\\udXXX`` escape, so it can be encoded as UTF-8."""
+    if not has_lone_surrogate(text):
+        return text
+    return "".join(char.encode("unicode_escape").decode("ascii") if 0xD800 <= ord(char) < 0xE000 else char
+                   for char in text)
+
+
 def truncate(text: str, limit: int) -> str:
     """``text`` cut to at most ``limit`` characters, ending in ``...`` when cut."""
     if limit < 4 or len(text) <= limit:

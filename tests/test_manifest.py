@@ -88,8 +88,15 @@ def test_metadata_values(manifest):
 
 def test_description(manifest):
     description = manifest["description"]
-    assert description == "Hex, YARA, regex, text, integer and IL/Pseudo C search with clickable reports"
-    assert 0 < len(description) <= 80 and description.strip() == description
+    assert description == "Hex, YARA, regex, text, integer and IL search"
+    assert 0 < len(description) <= 50 and description.strip() == description
+
+
+def test_long_description_does_not_overstate_ignore_case(manifest):
+    # case folding maps one character to one character (no "ss" for a sharp s, no ligatures)
+    text = manifest["longdescription"]
+    assert "full Unicode ignore-case" not in text
+    assert "Unicode ignore-case (one character for one character)" in text
 
 
 def test_long_description_names_every_search_command(manifest):
@@ -212,7 +219,8 @@ def _section(readme, heading):
 CREDITED = ("Binary Ninja's Find", "Vector35", "YARA", "VirusTotal", "BSD-3-Clause", "XORSearch", "Didier Stevens",
             "public domain", "binaryninja-yara", "starfleetcadet75", "binja_native_sigscan", "rikodot",
             "binja_coolsigmaker", "unknowntrojan", "AGPL-3.0", "IDA Pro SigMaker", "A200K", "Hex-Rays", "x64dbg",
-            "Shift-Or", "Baeza-Yates", "Gonnet")
+            "Shift-Or", "Baeza-Yates", "Gonnet", "Ghidra", "National Security Agency", "Apache-2.0",
+            "Search Memory", "Search Program Text", "IDA Pro", "Sig Scanner", "S1ckZer")
 
 
 def test_readme_credits_prior_art():
@@ -224,6 +232,8 @@ def test_readme_credits_prior_art():
     assert "not affiliated with or endorsed by Vector35, VirusTotal, Didier Stevens, Hex-Rays" in section
     for claim in ("the first", "the only", "the best", "better than", "faster than", "unlike"):
         assert claim not in section.lower(), claim
+    for filler in ("modest", "grateful", "please use it"):
+        assert filler not in section.lower(), filler
 
 
 def test_readme_sections_and_license_line():

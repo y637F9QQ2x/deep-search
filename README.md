@@ -150,7 +150,8 @@ rejected.
 
 * *Ignore case* matches every case form of each character: `k` also finds `K` and the Kelvin
   sign, `s` also finds the long s, `σ` finds `Σ` and `ς`. Case forms the encoding cannot
-  represent are skipped.
+  represent are skipped. Each character is compared with one character only: the German sharp
+  s does not find `SS`, and ligatures and other case forms of a different length are not tried.
 * *Only where a NUL terminator follows* requires the encoded NUL character right after the text.
 * *Search the text* can also look for every **single-byte XOR** form (keys from *XOR keys*,
   such as `1-255` or `0x20`), or for the **base64** text of the string at each of the three
@@ -282,6 +283,8 @@ exactly that of searching each range as one buffer, whatever the block size.
   `fullword`. Use YARA itself (see [Prior art](#prior-art)) to scan with rules.
 * Text strings are searched as typed, XOR-encoded with one byte or base64-encoded; rotated,
   shifted, added or multi-byte XOR encodings are not tried.
+* *Ignore case* for text strings compares one character with one character: the German sharp s
+  does not find `SS`, and ligatures and other case forms of a different length are not tried.
 * Patterns without a maximum length (`[-]`, `[N-]`, regex `*`, `+`, `{n,}`) only find a match
   that ends within `deep_search.unboundedOverlapKiB` after the block it starts in; the report
   says so.
@@ -317,22 +320,33 @@ exactly that of searching each range as one buffer, whatever the block size.
   with an upper bound (`{8,256}`), which keeps the work per start position bounded and the
   search cancellable. In overlapping mode any unbounded repeat rescans its run from every
   start.
-* Searching every XOR key tries up to 255 forms of the text at every offset, which is
-  noticeably slower than a plain search.
+* A case-sensitive XOR search in one encoding, or in encodings of the same length (such as
+  UTF-16LE and UTF-16BE), finds every key at once: XORing with one key leaves the difference
+  between neighbouring bytes unchanged, so the search looks for those differences and then
+  checks the key of each place found. With *Ignore case*, or with encodings of different
+  lengths, every XOR key tries its own forms of the text at every offset, which is noticeably
+  slower than a plain search.
 * A search history or highlight list written by a newer version of Deep Search is not used
   and not changed; while it is stored, searches add no highlights (they could not be recorded
   for *Clear Tags and Highlights...*), and the report says so.
 
 ## Prior art
 
-Deep Search is a modest, independent helper. Its notations and ideas were created and shared by
-the projects below, and much of what it does they already do well; we are grateful to their
-authors, and if one of them already fits your task, please use it.
+The projects below search binaries or define the notations Deep Search reads; several of them
+cover the same tasks.
 
 - **Binary Ninja's Find** by Vector35 (part of Binary Ninja): the Find dialog and sidebar search
   hex bytes, raw and escaped text, constants and the text of the current view (disassembly, IL
   or Pseudo C), and its Advanced Binary Search takes regular expressions and wildcard hex
   strings. It is the place to start; Deep Search adds a few forms around it.
+- **[Ghidra](https://github.com/NationalSecurityAgency/ghidra)** by the National Security Agency
+  (Apache-2.0): *Search Memory* finds hex, binary, string (ASCII, UTF-8 or UTF-16, optionally
+  ignoring case, or a regular expression) and decimal values with a chosen size, byte order and
+  alignment, with nibble and bit wildcards in hex and binary input, lists the matches in a
+  table and searches forward or backward; *Search Program Text* searches the listing's labels,
+  comments, instructions and data with `*` and `?` wildcards.
+- **IDA Pro** by Hex-Rays: its *Search* menu finds an immediate value, text in the disassembly
+  listing and a sequence of bytes, and repeats the last search of each kind.
 - **[YARA](https://github.com/VirusTotal/yara)** by VirusTotal (BSD-3-Clause): the hex-string
   syntax Deep Search reads (`??` and nibble wildcards, jumps, alternatives, the `~` operator)
   is YARA's, and its `xor`, `base64` and `base64wide` text forms follow YARA's string modifiers
@@ -346,6 +360,8 @@ authors, and if one of them already fits your task, please use it.
 - **[binja_native_sigscan](https://github.com/rikodot/binja_native_sigscan)** by rikodot (MIT)
   and **[binja_coolsigmaker](https://github.com/unknowntrojan/binja_coolsigmaker)** by
   unknowntrojan (AGPL-3.0): create byte signatures in Binary Ninja and search for them.
+- **[Sig Scanner](https://github.com/S1ckZer/Sig-Scanner---Binary-Ninja)** by S1ckZer (MIT): a
+  Binary Ninja sidebar that scans for and creates IDA-style byte pattern signatures.
 - **[IDA Pro SigMaker](https://github.com/A200K/IDA-Pro-SigMaker)** by A200K (MIT): its IDA
   style (`E8 ? ? ? ?`), x64dbg style (`E8 ?? ?? ?? ??`) and byte-string-plus-mask style
   (`\xE8\x00\x00\x00\x00 x????`) signatures, conventions of IDA Pro (Hex-Rays) and x64dbg
@@ -357,8 +373,8 @@ authors, and if one of them already fits your task, please use it.
 No code from these projects is used; this implementation follows the public YARA documentation
 for the hex-string syntax and the `xor` and `base64` text forms, and uses Python's standard
 library for regular expressions, text encodings and base64. Deep Search is not affiliated with
-or endorsed by Vector35, VirusTotal, Didier Stevens, Hex-Rays, the x64dbg project or the
-authors of the plugins named above.
+or endorsed by Vector35, VirusTotal, Didier Stevens, Hex-Rays, the National Security Agency, the
+x64dbg project or the authors of the plugins named above.
 
 ## Development
 

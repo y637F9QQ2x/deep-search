@@ -30,7 +30,7 @@ from .core.report import (
     scan_json,
 )
 from .core.scanner import DEFAULT_MAX_RESULTS, MAX_OVERLAP, MAX_RESULTS_LIMIT
-from .core.textutil import mark_position
+from .core.textutil import latin1_label, mark_position, utf8_safe
 
 LOGGER_NAME = "DeepSearch"
 MENU = "Deep Search"
@@ -430,6 +430,17 @@ def _text(field: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _labels(choices: Sequence[Any]) -> List[str]:
+    """Choice labels Binary Ninja can show: it encodes them with ``charmap`` (Latin-1), so others are escaped."""
+    return [latin1_label(str(choice)) for choice in choices]
+
+
+def _text_field(prompt: str, default: str, multiline: bool = False) -> Any:
+    """A text field whose pre-filled text can be encoded as UTF-8 (Binary Ninja does so)."""
+    factory = getattr(bn, "MultilineTextField", None) if multiline else None
+    return (factory or bn.TextLineField)(prompt, utf8_safe(default) if isinstance(default, str) else default)
+
+
 def _checkbox(prompt: str, default: bool) -> Any:
     factory = getattr(bn, "CheckboxField", None)
     if factory is not None:
@@ -447,7 +458,7 @@ def _flag(field: Any, default: bool) -> bool:
 
 
 def _choice_field(prompt: str, choices: Sequence[Tuple[str, str]], value: str) -> Any:
-    return bn.ChoiceField(prompt, [label for _key, label in choices], _index(choices, value))
+    return bn.ChoiceField(prompt, _labels([label for _key, label in choices]), _index(choices, value))
 
 
 def _save_field() -> Any:
@@ -456,8 +467,7 @@ def _save_field() -> Any:
 
 def _pattern_field(kind: str, text: str) -> Any:
     """A multi-line field for YARA strings (rules span lines and use // comments), else a single line."""
-    factory = getattr(bn, "MultilineTextField", None) if kind == "yara_hex" else None
-    return (factory or bn.TextLineField)(PATTERN_PROMPT, text)
+    return _text_field(PATTERN_PROMPT, text, multiline=kind == "yara_hex")
 
 
 def error_text(what: str, text: str, exc: ParseError) -> str:
@@ -536,11 +546,11 @@ def ask_byte_query(
         extra: Dict[str, Any] = {}
         if kind == "string":
             extra["encoding"] = _choice_field("Text encoding", ENCODING_CHOICES, encoding)
-            extra["other"] = bn.TextLineField("Other encodings (Python codec names, e.g. cp932+utf16be)",
-                                              other_encodings)
+            extra["other"] = _text_field("Other encodings (Python codec names, e.g. cp932+utf16be)",
+                                         other_encodings)
             extra["case"] = _checkbox("Ignore case", ignore_case)
             extra["variant"] = _choice_field("Search the text", VARIANT_CHOICES, variant)
-            extra["xor"] = bn.TextLineField("XOR keys (e.g. 1-255 or 0x20)", xor_text)
+            extra["xor"] = _text_field("XOR keys (e.g. 1-255 or 0x20)", xor_text)
             extra["nul"] = _checkbox("Only where a NUL terminator follows", null_terminated)
         elif kind == "regex":
             extra["case"] = _checkbox("Ignore case (ASCII letters only)", ignore_case)
@@ -698,7 +708,7 @@ def ask_il_query(
         title = "%s: %s" % (MENU, TITLES[KIND_IL])
         intro = HINTS[KIND_IL]
     for attempt in range(MAX_FORM_ATTEMPTS):
-        text_field = bn.TextLineField("Text", text)
+        text_field = _text_field("Text", text)
         mode_field = _choice_field("Match", MATCH_CHOICES, mode)
         level_field = _choice_field("Listing", IL_CHOICES, level)
         fields: List[Any] = [intro, text_field, mode_field, level_field]
@@ -706,7 +716,7 @@ def ask_il_query(
         if il_range is None and len(scope_choices) > 1:
             scope_field = _choice_field("Search in", scope_choices, scope)
             fields.append(scope_field)
-        filter_field = bn.TextLineField("Only functions whose name contains (optional)", name_filter)
+        filter_field = _text_field("Only functions whose name contains (optional)", name_filter)
         case_field = _checkbox("Case sensitive", case_sensitive)
         save_field = _save_field()
         fields.extend([filter_field, case_field, save_field])
@@ -811,7 +821,9 @@ def _annotate(bv: Any, items: Sequence[Tuple[int, str]], config: Config,
                     note = note[:-1] + "; %d match(es) were already tagged by an earlier run of this search." % present
                 notes.append(note)
                 if added >= config.max_tags and len(items) > added + present:
-                    notes.append("Tagging stopped at the limit of %d tags (setting %s)." % (config.max_tags, KEY_MAX_TAGS))
+                    limit_note = "Tagging stopped at the limit of %d tags (setting %s)." % (config.max_tags, KEY_MAX_TAGS)
+                    notes.append(limit_note)
+                    _log("warn", "%s: %s" % (MENU, limit_note))
             if config.highlight:
                 # only as many new highlights as can still be recorded, so Clear Tags and Highlights finds them all
                 budget = max(0, bn_adapter.MAX_HIGHLIGHTS - len(bn_adapter.load_highlight_records(bv)))
@@ -820,6 +832,7 @@ def _annotate(bv: Any, items: Sequence[Tuple[int, str]], config: Config,
                 notes.append("Highlighted %d instruction(s)." % len(records))
                 if limited:  # an instruction was left unhighlighted because of the limit
                     notes.append(HIGHLIGHT_LIMIT_NOTE % bn_adapter.MAX_HIGHLIGHTS)
+                    _log("warn", "%s: %s" % (MENU, HIGHLIGHT_LIMIT_NOTE % bn_adapter.MAX_HIGHLIGHTS))
             if _asked_to_stop(cancelled):
                 notes.append("The search was cancelled while its matches were tagged or highlighted; the tags and "
                              "highlights added until then were kept.")
@@ -893,7 +906,11 @@ def execute_byte_search(
     if show:
         bv.show_markdown_report(title, render_byte_markdown(summary, outcome.hits, group_names=names),
                                 render_byte_text(summary, outcome.hits, group_names=names))
-    _log("info", "%s: %d match(es) for %s" % (title, len(outcome.hits), label))
+    if outcome.result.truncated:
+        _log("warn", "%s: at least %d match(es) for %s; the search stopped at the limit of %d (setting %s)"
+             % (title, len(outcome.hits), label, config.max_results, KEY_MAX_RESULTS))
+    else:
+        _log("info", "%s: %d match(es) for %s" % (title, len(outcome.hits), label))
     return outcome
 
 
@@ -943,7 +960,11 @@ def execute_il_search(
     _store_history(bv, query, config.history_size)
     if show:
         bv.show_markdown_report(title, render_il_markdown(summary, outcome.hits), render_il_text(summary, outcome.hits))
-    _log("info", "%s: %d matching line(s) for %s" % (title, len(outcome.hits), label))
+    if outcome.truncated:
+        _log("warn", "%s: at least %d matching line(s) for %s; the search stopped at the limit of %d (setting %s)"
+             % (title, len(outcome.hits), label, config.max_results, KEY_MAX_RESULTS))
+    else:
+        _log("info", "%s: %d matching line(s) for %s" % (title, len(outcome.hits), label))
     return outcome
 
 
@@ -1188,7 +1209,7 @@ def cmd_selection(bv: Any, start: int, length: int) -> Optional[SearchTask]:
     previous = _latest(bv, byte_search=True)
     order = sorted(KIND_CHOICES, key=lambda item: 0 if previous is not None and item[0] == previous.kind else 1)
     index = bn.get_choice_input("Pattern type to search for in 0x%x-0x%x" % (start, start + length),
-                                MENU + ": Search Within Selection", [label for _key, label in order])
+                                MENU + ": Search Within Selection", _labels([label for _key, label in order]))
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(order):
         return None
     kind = order[index][0]
@@ -1280,7 +1301,7 @@ def cmd_history(bv: Any) -> Optional[SearchTask]:
     if not history:
         _message(_no_history_message())
         return None
-    search_field = bn.ChoiceField("Search", [query.history_label(100) for query in history], 0)
+    search_field = bn.ChoiceField("Search", _labels([query.history_label(100) for query in history]), 0)
     action_field = _choice_field("Action", HISTORY_ACTIONS, "run")
     if not bn.get_form_input([search_field, action_field], MENU + ": Search History"):
         return None
@@ -1410,7 +1431,7 @@ def _ask_and_clear(bv: Any, tags: Any, records: int, has_type: bool, groups: Lis
     if len(groups) > 1:
         choices = ["Everything: %s tag(s) and %d highlighted instruction(s)" % (count_text, records)]
         choices += ["Only the %d tag(s) of %s" % (count, name) for name, count in groups[:50]]
-        index = bn.get_choice_input("What should be removed?", MENU + ": Clear Tags and Highlights", choices)
+        index = bn.get_choice_input("What should be removed?", MENU + ": Clear Tags and Highlights", _labels(choices))
         if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(choices):
             return 0, 0
         if index > 0:

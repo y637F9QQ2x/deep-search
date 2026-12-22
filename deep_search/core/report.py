@@ -104,8 +104,8 @@ def _count(count: int, word: str, plural: str = "") -> str:
 def byte_summary(title: str, query_label: str, scope_label: str, result: ScanResult, limit: int) -> SearchSummary:
     """Header for a byte search report built from its :class:`ScanResult`."""
     matches = _count(len(result.matches), "match", "matches")
-    if result.truncated:
-        matches += " (stopped at the limit of %d)" % limit
+    if result.truncated:  # more matches may follow the last one kept
+        matches = "at least %s (stopped at the limit of %d)" % (matches, limit)
     if result.cancelled:
         matches += " (cancelled)"
     details = (
@@ -142,8 +142,8 @@ def il_summary(
     if extra:
         searched += " (%s)" % "; ".join(extra)
     matches = _count(hits, "match", "matches")
-    if truncated and limit is not None:
-        matches += " (stopped at the limit of %d)" % limit
+    if truncated and limit is not None:  # more matching lines may follow the last one kept
+        matches = "at least %s (stopped at the limit of %d)" % (matches, limit)
     if cancelled:
         matches += " (cancelled)"
     details: Tuple[Tuple[str, str], ...] = (("Query", query_label),)

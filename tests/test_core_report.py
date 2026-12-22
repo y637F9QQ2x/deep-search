@@ -96,7 +96,7 @@ def test_byte_summary():
     assert details["Query"] == "hex 4D"
     assert details["Scope"] == "All segments: 2 ranges, 20 bytes"
     assert details["Scanned"] == "15 bytes"
-    assert details["Matches"] == "3 matches (stopped at the limit of 3) (cancelled)"
+    assert details["Matches"] == "at least 3 matches (stopped at the limit of 3) (cancelled)"
     one = byte_summary("T", "q", "Selection", ScanResult(matches=[HITS[0].match], ranges=[(0, 1)], bytes_total=1), 10)
     assert dict(one.details)["Matches"] == "1 match" and dict(one.details)["Scope"] == "Selection: 1 range, 1 byte"
     # large sizes are shown in binary units with the exact count
@@ -110,7 +110,7 @@ def test_il_summary():
     summary = il_summary("T", "q", 10, 200, 2, failed=3, truncated=True, cancelled=True, limit=2, notes=["n"])
     details = dict(summary.details)
     assert details["Searched"] == "10 functions, 200 lines (3 without text at this level)"
-    assert details["Matches"] == "2 matches (stopped at the limit of 2) (cancelled)"
+    assert details["Matches"] == "at least 2 matches (stopped at the limit of 2) (cancelled)"
     assert summary.notes == ("n",)
     plain = dict(il_summary("T", "q", 1, 1, 1).details)
     assert plain["Searched"] == "1 function, 1 line" and plain["Matches"] == "1 match"
