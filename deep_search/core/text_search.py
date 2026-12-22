@@ -29,7 +29,7 @@ Three match modes are supported:
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .errors import ParseError
 
@@ -117,6 +117,12 @@ def line_matcher(query: str, case_sensitive: bool = False, mode: str = "substrin
     return lambda line: word.search(normalize_text(line, case_sensitive)) is not None
 
 
+def cut_lines_note(count: int) -> str:
+    """The note for ``count`` lines that were searched only in their first MAX_LINE_CHARS characters."""
+    return ("%d line(s) longer than %d characters were searched only in their first %d characters; a match after "
+            "that point is not found." % (count, MAX_LINE_CHARS, MAX_LINE_CHARS))
+
+
 def search_il_text(
     lines: Iterable[Any],
     query: str,
@@ -124,25 +130,34 @@ def search_il_text(
     *,
     max_results: Optional[int] = None,
     mode: str = "substring",
+    stats: Optional[Dict[str, int]] = None,
 ) -> List[Tuple[int, str]]:
     """``(address, text)`` items of ``lines`` that match the query (see the module docs for ``mode``).
 
     ``lines`` holds ``(address, text)`` pairs; malformed items (wrong shape,
     non-integer or negative address, non-string text) are skipped.  Results
-    keep the input order and the original, un-normalized text.
+    keep the input order and the original, un-normalized text.  A line is
+    searched in its first MAX_LINE_CHARS characters; when ``stats`` is a
+    dict, ``stats["cut_lines"]`` is set to the number of searched lines that
+    were longer (see :func:`cut_lines_note`).
     """
     matches = line_matcher(query, case_sensitive, mode)
     if max_results is not None and (not _is_int(max_results) or max_results < 1):
         raise ValueError("max_results must be a positive int or None")
     results: List[Tuple[int, str]] = []
+    cut = 0
     for item in lines:
         if not isinstance(item, (tuple, list)) or len(item) != 2:
             continue
         address, text = item
         if not _is_int(address) or address < 0 or not isinstance(text, str):
             continue
+        if len(text) > MAX_LINE_CHARS:
+            cut += 1
         if matches(text[:MAX_LINE_CHARS]):
             results.append((address, text))
             if max_results is not None and len(results) >= max_results:
                 break
+    if stats is not None:
+        stats["cut_lines"] = cut
     return results

@@ -113,7 +113,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.2"
+    assert manifest["version"] == "1.0.3"
     with open(os.path.join(REPO, "deep_search", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [
@@ -241,3 +241,24 @@ def test_readme_sections_and_license_line():
     for key, _properties in plugin.SETTINGS:
         assert "`%s`" % plugin.legacy_key(key) not in readme.replace("(for example `deepSearch.maxResults`)", ""), key
     assert "`deep_search.state`" in readme and "`deep_search.history`" in readme
+
+
+def test_time_budgets_are_opt_in():
+    """Every elapsed-time assertion of the suite runs only with DEEP_SEARCH_PERF set (shared CI runners are slow)."""
+    gate = 'if os.environ.get("DEEP_SEARCH_PERF"):'
+    tests = os.path.join(REPO, "tests")
+    timed = 0
+    for name in sorted(os.listdir(tests)):
+        if not name.endswith(".py"):
+            continue
+        with open(os.path.join(tests, name), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        for number, line in enumerate(lines):
+            code = line.strip()
+            if not code.startswith("assert") or not re.search(r"(elapsed|perf_counter\(\)|monotonic\(\))[^,]*<", code):
+                continue
+            timed += 1
+            assert lines[number - 1].strip() == gate, "%s:%d: %s" % (name, number + 1, code)
+    assert timed >= 9
+    with open(os.path.join(REPO, "README.md"), encoding="utf-8") as handle:
+        assert "| `DEEP_SEARCH_PERF` |" in handle.read()

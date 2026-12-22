@@ -95,6 +95,22 @@ def test_long_lines_are_searched_up_to_the_limit():
     assert search_il_text([(2, near)], "needle") == [(2, near)]
 
 
+
+def test_long_lines_that_were_cut_are_counted():
+    from deep_search.core.text_search import cut_lines_note
+
+    long_line = "x" * (MAX_LINE_CHARS - 6) + " needle"
+    exact = "y" * MAX_LINE_CHARS  # exactly the limit: searched whole
+    stats = {}
+    assert search_il_text([(1, long_line), (2, exact), (3, "needle"), (4, long_line)], "needle", stats=stats) == [
+        (3, "needle")]
+    assert stats == {"cut_lines": 2}
+    stats = {}
+    assert search_il_text([(1, "needle")], "needle", stats=stats) == [(1, "needle")] and stats == {"cut_lines": 0}
+    assert cut_lines_note(2) == ("2 line(s) longer than %d characters were searched only in their first %d "
+                                 "characters; a match after that point is not found." % (MAX_LINE_CHARS, MAX_LINE_CHARS))
+
+
 @pytest.mark.parametrize("query", ["", "   ", "\t\n"])
 def test_empty_query_is_an_error(query):
     with pytest.raises(ParseError):

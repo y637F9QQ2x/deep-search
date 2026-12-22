@@ -358,3 +358,40 @@ def test_a_full_state_fits_its_size_cap():
     state = state_from_json(text)
     assert state.history == tuple(history) and len(state.highlights) == MAX_HIGHLIGHTS
     assert MAX_STATE_JSON == 1 << 24
+
+
+def test_unreadable_state_entries_are_counted_and_kept():
+    from deep_search.core.query import StoredState, dump_json, state_from_json, state_to_json
+
+    good = SearchQuery("hex", "4D").to_dict()
+    other_python = {"kind": "string", "text": "x", "encoding": "no-such-codec-here"}  # a codec this Python lacks
+    huge = {"kind": "string", "text": "x" * (query_module.MAX_KEPT_ENTRY_JSON + 1), "encoding": "no-such-codec"}
+    document = dump_json({"version": 1, "queries": [good, other_python, "junk", huge],
+                          "highlights": [[16, 17], "junk", [1, -1], [18, 19]]})
+    state = state_from_json(document)
+    assert state.history == (SearchQuery("hex", "4D"),) and state.highlights == ((16, 17), (18, 19))
+    assert state.dropped_queries == 3 and state.dropped_highlights == 2 and state.dropped == 5
+    assert state.unread_queries == (other_python,)  # objects of a bounded size are kept, nothing else
+    assert state == StoredState((SearchQuery("hex", "4D"),), ((16, 17), (18, 19)))  # bookkeeping is not compared
+    # written back after the history, so a version that can read it gets it again
+    again = json.loads(state_to_json(state.history, state.highlights, state.unread_queries))
+    assert again["queries"] == [good, other_python]
+    assert state_from_json(dump_json(again)).unread_queries == (other_python,)
+    full = [SearchQuery("hex", "%02X" % value) for value in range(query_module.MAX_HISTORY)]
+    assert len(json.loads(state_to_json(full, (), [other_python]))["queries"]) == query_module.MAX_HISTORY
+    clean = state_from_json(state_to_json(state.history, state.highlights))
+    assert clean.dropped == 0 and clean.unread_queries == ()
+
+
+def test_legacy_documents_report_unreadable_entries():
+    from deep_search.core.query import dump_json, highlights_from_json, history_from_json
+
+    bad = {"kind": "string", "text": "x", "encoding": "no-such-codec-here"}
+    rejected = []
+    assert history_from_json(dump_json({"version": 1, "queries": [bad, SearchQuery("hex", "4D").to_dict()]}),
+                             rejected) == [SearchQuery("hex", "4D")]
+    assert rejected == [bad]
+    rejected = []
+    assert highlights_from_json(dump_json({"version": 1, "highlights": [[1, 2], [3]]}), rejected) == [(1, 2)]
+    assert rejected == [[3]]
+    assert history_from_json(dump_json({"version": 1, "queries": [bad]})) == []  # without a list to fill

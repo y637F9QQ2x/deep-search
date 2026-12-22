@@ -868,6 +868,8 @@ def execute_byte_search(
         find_refs=config.find_refs,
         overlap_hint=" (setting %s)" % KEY_UNBOUNDED_OVERLAP,
     )
+    for warning in outcome.result.warnings:  # data the scan or its span lists left out (also in the notes)
+        _log("warn", "%s: %s" % (MENU, warning))
     label = query.label()
     notes = _pattern_warnings(query) + list(outcome.notes)
     if outcome.result.cancelled:
@@ -1084,10 +1086,11 @@ class ClearTask(_Task):
     (``removed`` is -1 when the whole tag type was removed).
     """
 
-    def __init__(self, bv: Any, label: Optional[str] = None) -> None:
+    def __init__(self, bv: Any, label: Optional[str] = None, tags: Any = bn_adapter.LIST_TAGS) -> None:
         _Task.__init__(self, "removing tags and highlights...")
         self.bv = bv
         self.label = label
+        self.tags = tags  # the tags listed by ClearListTask (listed again by the removal when not given)
         self.removed = 0
         self.cleared = 0
         self.failed = 0
@@ -1097,7 +1100,7 @@ class ClearTask(_Task):
     def run(self) -> None:
         try:
             outcome = bn_adapter.clear_plugin_annotations(self.bv, self.label, cancelled=self._is_cancelled,
-                                                          status=self._set_progress)
+                                                          status=self._set_progress, tags=self.tags)
         except Exception as exc:
             self._failed("removal of tags and highlights", exc)
             return
@@ -1336,22 +1339,76 @@ def cmd_save(bv: Any) -> Optional[ExportTask]:
     return task
 
 
-def cmd_clear(bv: Any) -> Any:
-    """Ask what to remove (everything or one search's tags), confirm, then remove it in a background task.
+class ClearListTask(_Task):
+    """Lists the plugin's tags and highlight records in a cancellable background task (a database can hold many
+    thousands), then asks on the main thread what to remove and starts a :class:`ClearTask` with the tags listed.
 
-    Returns the started :class:`ClearTask` (which reports the result), or ``(0, 0)`` when nothing was removed.
+    ``outcome`` is that ClearTask, or ``(0, 0)`` when nothing is removed; ``None`` until the questions were answered.
     """
-    tags = bn_adapter.plugin_tags(bv)
-    records = bn_adapter.load_highlight_records(bv)
-    has_type = bv.get_tag_type(bn_adapter.TAG_TYPE_NAME) is not None
+
+    def __init__(self, bv: Any) -> None:
+        _Task.__init__(self, "listing tags and highlights...")
+        self.bv = bv
+        self.outcome: Any = None
+
+    def run(self) -> None:
+        bv = self.bv
+        try:
+            tags = bn_adapter.plugin_tags(bv)
+            if self._is_cancelled():
+                self.outcome = (0, 0)
+                return
+            records = len(bn_adapter.load_highlight_records(bv))
+            has_type = bv.get_tag_type(bn_adapter.TAG_TYPE_NAME) is not None
+            groups = bn_adapter.tag_groups(tags or [])
+        except Exception as exc:
+            self.outcome = (0, 0)
+            self._failed("listing of tags and highlights", exc)
+            return
+        if self._is_cancelled():
+            self.outcome = (0, 0)
+            return
+        _on_main_thread(lambda: self._ask(tags, records, has_type, groups))
+
+    def _ask(self, tags: Any, records: int, has_type: bool, groups: List[Tuple[str, int]]) -> None:
+        try:
+            self.outcome = _ask_and_clear(self.bv, tags, records, has_type, groups)
+        except Exception as exc:
+            self.outcome = (0, 0)
+            self._failed("removal of tags and highlights", exc)
+
+
+def _on_main_thread(function: Callable[[], None]) -> None:
+    """Run ``function`` on the UI thread (prompts must not run in a background task)."""
+    runner = getattr(bn, "execute_on_main_thread", None)
+    if callable(runner):
+        runner(function)
+    else:
+        function()
+
+
+def cmd_clear(bv: Any) -> Any:
+    """List the plugin's tags and highlights in a background task, then ask what to remove, confirm, and remove it in
+    another background task.
+
+    Returns the started :class:`ClearTask` (which reports the result), or ``(0, 0)`` when nothing was removed, once
+    the listing finished and the questions were answered (always with the stand-in API, whose tasks run at once);
+    until then the :class:`ClearListTask`.
+    """
+    listing = ClearListTask(bv)
+    listing.start()
+    return listing if listing.outcome is None else listing.outcome
+
+
+def _ask_and_clear(bv: Any, tags: Any, records: int, has_type: bool, groups: List[Tuple[str, int]]) -> Any:
+    """The questions of :func:`cmd_clear` over the listed ``tags``; the started ClearTask or ``(0, 0)``."""
     if not records and (tags == [] or (tags is None and not has_type)):
         _message("There are no Deep Search tags or highlights to clear.")
         return 0, 0
     label: Optional[str] = None
     count_text = "all" if tags is None else str(len(tags))
-    groups = bn_adapter.tag_groups(tags or [])
     if len(groups) > 1:
-        choices = ["Everything: %s tag(s) and %d highlighted instruction(s)" % (count_text, len(records))]
+        choices = ["Everything: %s tag(s) and %d highlighted instruction(s)" % (count_text, records)]
         choices += ["Only the %d tag(s) of %s" % (count, name) for name, count in groups[:50]]
         index = bn.get_choice_input("What should be removed?", MENU + ": Clear Tags and Highlights", choices)
         if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(choices):
@@ -1360,14 +1417,14 @@ def cmd_clear(bv: Any) -> Any:
             label = groups[index - 1][0]
     if label is None:
         question = ("Remove %s tag(s) of type '%s' (including any you added yourself) and the cyan highlights of "
-                    "%d instruction(s) set by Deep Search?" % (count_text, bn_adapter.TAG_TYPE_NAME, len(records)))
+                    "%d instruction(s) set by Deep Search?" % (count_text, bn_adapter.TAG_TYPE_NAME, records))
     else:
         question = "Remove the %d tag(s) of %s?" % (dict(groups)[label], label)
     # Tags are removed one by one as undoable user actions; only the fallback (tags that cannot be listed)
     # removes the whole tag type, which is not guaranteed to be undoable.
     if not _confirm(question + ("" if tags is None else "\n\nUndo restores them.")):
         return 0, 0
-    task = ClearTask(bv, label)
+    task = ClearTask(bv, label, tags)
     task.start()
     return task
 

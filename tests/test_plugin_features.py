@@ -777,3 +777,85 @@ def test_a_search_cancelled_while_its_text_string_compiles_is_reported_as_cancel
     assert 0x402200 in [hit.address for hit in found.hits]
     assert bn_adapter.find_adjacent(sample_view, query, 0x400000, True, cancelled=lambda: True) is None
     assert bn_adapter.find_adjacent(sample_view, query, 0x400000, True, cancelled=lambda: False) is not None
+
+
+def test_clear_lists_tags_and_highlights_in_a_background_task(sample_view, settings, monkeypatch):
+    settings.set_bool(plugin.KEY_HIGHLIGHT, True)
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    plugin.execute_byte_search(sample_view, SearchQuery("string", "Hello"), show=False)
+    running = []
+    listed = []
+    original_run, original_tags, original_records = (plugin.ClearListTask.run, bn_adapter.plugin_tags,
+                                                     bn_adapter.load_highlight_records)
+
+    def run(self):
+        running.append(self)
+        try:
+            original_run(self)
+        finally:
+            running.remove(self)
+
+    def plugin_tags(bv):
+        listed.append(("tags", bool(running)))
+        return original_tags(bv)
+
+    def load_highlight_records(bv):
+        listed.append(("records", bool(running)))
+        return original_records(bv)
+
+    monkeypatch.setattr(plugin.ClearListTask, "run", run)
+    monkeypatch.setattr(bn_adapter, "plugin_tags", plugin_tags)
+    monkeypatch.setattr(bn_adapter, "load_highlight_records", load_highlight_records)
+    binaryninja.CHOICE_RESPONSES.append(0)
+    binaryninja.MESSAGE_RESPONSES.append(YES)
+    task = plugin.cmd_clear(sample_view)
+    assert isinstance(task, plugin.ClearTask) and (task.removed, task.cleared) == (3, 1)
+    # listed once, in the background task (not on the UI thread, and not again by the removal)
+    assert listed == [("tags", True), ("records", True)]
+    assert binaryninja.MAIN_THREAD_CALLS  # the questions were asked on the main thread
+    assert binaryninja.CHOICES[-1][2][0] == "Everything: 3 tag(s) and 1 highlighted instruction(s)"
+    assert sample_view.all_tags() == []
+
+
+def test_a_cancelled_or_failed_clear_listing_asks_nothing(sample_view, monkeypatch):
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    cancelled = plugin.ClearListTask(sample_view)
+    cancelled.cancelled = True
+    cancelled.start()
+    assert cancelled.outcome == (0, 0) and binaryninja.CHOICES == [] and binaryninja.MESSAGES == []
+    assert len(sample_view.all_tags()) == 2
+
+    def explode(bv):
+        raise MemoryError("too many tags")
+
+    monkeypatch.setattr(bn_adapter, "plugin_tags", explode)
+    assert plugin.cmd_clear(sample_view) == (0, 0)
+    assert last_message().startswith("The listing of tags and highlights failed: MemoryError")
+    assert len(sample_view.all_tags()) == 2
+
+
+def test_the_clear_questions_wait_for_the_main_thread(sample_view, monkeypatch):
+    plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    queued = []
+    monkeypatch.setattr(binaryninja, "execute_on_main_thread", queued.append)
+    listing = plugin.cmd_clear(sample_view)
+    # nothing asked yet: the caller gets the listing task back
+    assert isinstance(listing, plugin.ClearListTask) and listing.outcome is None and len(queued) == 1
+    assert binaryninja.MESSAGES == []
+    binaryninja.MESSAGE_RESPONSES.append(YES)
+    queued[0]()
+    assert isinstance(listing.outcome, plugin.ClearTask) and listing.outcome.removed == 2
+
+
+def test_left_out_scan_data_is_logged_as_a_warning_and_noted(sample_view, monkeypatch):
+    import deep_search.core.scanner as scanner_module
+
+    monkeypatch.setattr(scanner_module, "MAX_UNREADABLE_SPANS", 0)  # the hole at 0x402800 is not listed
+    del binaryninja.LOG[:]
+    outcome = plugin.execute_byte_search(sample_view, SearchQuery("hex", "4D 5A"), show=False)
+    assert outcome.result.unreadable == [] and outcome.result.unreadable_dropped == 1
+    note = outcome.result.warnings[0]
+    assert "at least 1 more unreadable span(s) are not listed" in note
+    assert ("warn", "Deep Search: " + note) in binaryninja.LOG
+    assert note in plugin.last_results(sample_view).summary.notes
+    assert plugin.scan_json(outcome.result)["unreadable_truncated"] is True

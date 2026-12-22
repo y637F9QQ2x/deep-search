@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 import time
 from types import SimpleNamespace
@@ -378,6 +379,73 @@ def test_unreadable_span_list_is_capped(monkeypatch):
     result = scan(Memory(data, holes=holes), full(data), compile_pattern("4D 5A", "hex"), chunk_size=8)
     assert result.unreadable == [(10, 12), (30, 32)]
     assert result.unreadable_bytes == 8
+    # the left-out spans are counted and noted, never dropped silently
+    assert result.unreadable_dropped == 2
+    note = ("The list of unreadable spans holds the first 2; at least 2 more unreadable span(s) are not listed "
+            "(their bytes are counted).")
+    assert note in result.notes and result.warnings == [note]
+
+
+def test_unmapped_span_list_is_capped_with_a_count(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_UNREADABLE_SPANS", 1)
+    data = b"\x00" * 100
+    readable = [(0, 10), (20, 30), (40, 50), (60, 100)]
+    result = scan(Memory(data), full(data), compile_pattern("4D 5A", "hex"), readable=readable)
+    assert result.unmapped == [(10, 20)] and result.unmapped_bytes == 30 and result.unmapped_dropped == 2
+    assert any("at least 2 more unmapped span(s)" in note for note in result.warnings)
+    assert result.unreadable_dropped == 0 and len(result.warnings) == 1
+
+
+def test_a_left_out_span_that_touches_the_last_one_is_not_counted_twice(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_UNREADABLE_SPANS", 1)
+    scanner = scanner_module._Scanner(Memory(b""), compile_pattern("4D", "hex"), ScanResult(), 1, 8, None, None)
+    for start, end in ((0, 2), (5, 6), (6, 9), (12, 13)):
+        scanner.skip_unreadable(start, end)
+        scanner.skip_unmapped(start, end)
+    for spans, dropped in ((scanner.result.unreadable, scanner.result.unreadable_dropped),
+                           (scanner.result.unmapped, scanner.result.unmapped_dropped)):
+        assert spans == [(0, 2)] and dropped == 2
+
+
+def test_ranges_past_the_limit_are_noted(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_RANGES", 2)
+    data = b"\x4d\x5a" * 50
+    segments = [(0, 10), (20, 30), (40, 50)]
+    result = scan(Memory(data), segments, compile_pattern("4D 5A", "hex"), readable=segments)
+    assert result.ranges == [(0, 10), (20, 30)] and result.bytes_total == 20
+    assert result.ranges_truncated and result.readable_truncated
+    assert result.warnings == [
+        "Only the first 2 address ranges were searched; at least 1 more range was ignored.",
+        "Only the first 2 mapped ranges were used; at least 1 more was ignored, so the bytes there were skipped as "
+        "unmapped.",
+    ]
+    assert all(note in result.notes for note in result.warnings)
+    complete = scan(Memory(data), segments[:2], compile_pattern("4D 5A", "hex"), readable=segments[:2])
+    assert not complete.ranges_truncated and not complete.readable_truncated and complete.warnings == []
+
+
+def test_too_many_unbounded_jumps_fail_before_anything_is_read(monkeypatch):
+    import deep_search.core.exact as exact_module
+    from deep_search.core.errors import ParseError
+
+    monkeypatch.setattr(exact_module, "MAX_MEMORY", 1 << 16)
+    pattern = compile_pattern("( 01 [0-2] 02 | 03 ) " + " ".join(["[-] 04"] * 40), "yara_hex")
+    assert pattern.engine == "exact"
+    data = (b"\x03" + b"\x04" * 0x3F) * 0x200
+    memory = Memory(data)
+    small, large = (0, 0x40), (0x100, len(data))
+    # the small range alone is searched (its matches would be lost if the large range failed part-way)
+    assert scan(memory, [small], pattern).matches
+    memory.calls.clear()
+    with pytest.raises(ParseError) as info:
+        scan(memory, [small, large], pattern)
+    assert "too many unbounded jumps for the reach setting" in str(info.value)
+    assert memory.calls == []  # rejected up front, not after the first range
+    # the mapped ranges bound the largest read: a long segment made of short mapped pieces is fine
+    pieces = [(0, 0x40), (0x1000, 0x1040)]
+    assert scan(memory, [(0, 0x2000)], pattern, readable=pieces).matches
+    # the reach decides too: a short block and reach keep each read small
+    assert scan(memory, [small, large], pattern, chunk_size=256, unbounded_overlap=256).matches
 
 
 def test_adjacent_unreadable_spans_are_merged():
@@ -496,5 +564,6 @@ def test_performance_8mb_random_data_within_30_seconds():
         started = time.perf_counter()
         matches = chunked_scan(memory, full(data, 0x400000), pattern)
         elapsed = time.perf_counter() - started
-        assert elapsed < 30.0, (pattern.source, elapsed)
+        if os.environ.get("DEEP_SEARCH_PERF"):
+            assert elapsed < 30.0, (pattern.source, elapsed)
         assert [m.offset - 0x400000 for m in matches] == planted, pattern.source

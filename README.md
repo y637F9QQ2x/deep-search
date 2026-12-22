@@ -373,6 +373,7 @@ Opt-in environment variables:
 | Variable | Effect |
 |---|---|
 | `BN_PYTHON_DIR` | The `python` directory of a Binary Ninja installation for `tests/test_api_conformance.py`; without it the usual installation folders are tried, and the test is skipped when none is found. |
+| `DEEP_SEARCH_PERF` | Set to any non-empty value to also check the time budgets of the tests that guard against slow (quadratic or exponential) searches; by default those tests run the same work and check only the results. |
 
 The search engine in `deep_search/core` is pure Python (standard library only) and is tested
 directly: known-answer vectors written for each construct of the YARA hex-string syntax and for

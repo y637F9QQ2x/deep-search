@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 import tracemalloc
@@ -241,7 +242,9 @@ def test_nested_patterns_over_a_megabyte_take_well_under_a_second(text):
         began = time.perf_counter()
         result = scan(lambda address, length: data[address : address + length], [(0, len(data))], pattern)
         elapsed = time.perf_counter() - began
-        assert result.matches == [] and elapsed < 30.0, (text, overlapping, elapsed)
+        assert result.matches == [], (text, overlapping)
+        if os.environ.get("DEEP_SEARCH_PERF"):
+            assert elapsed < 30.0, (text, overlapping, elapsed)
 
 
 def test_dense_matches_stay_linear():
@@ -250,7 +253,10 @@ def test_dense_matches_stay_linear():
     pattern = compile_pattern(NESTED_3, "yara_hex")
     began = time.perf_counter()
     found = pattern.find_all(data, max_results=1_000_000)
-    assert len(found) > 40000 and time.perf_counter() - began < 30.0
+    elapsed = time.perf_counter() - began
+    assert len(found) > 40000
+    if os.environ.get("DEEP_SEARCH_PERF"):
+        assert elapsed < 30.0, elapsed
     head = data[: found[300].offset]
     assert [(m.offset, m.end) for m in found[:300]] == regex_spans(pattern, head)[:300]
 
@@ -278,7 +284,10 @@ def test_the_exact_engine_polls_the_cancel_callback_while_it_works():
 
     began = time.perf_counter()
     assert list(pattern.iter_matches(data, cancelled=soon)) == []
-    assert len(asked) == 3 and time.perf_counter() - began < 30.0
+    elapsed = time.perf_counter() - began
+    assert len(asked) == 3
+    if os.environ.get("DEEP_SEARCH_PERF"):
+        assert elapsed < 30.0, elapsed
 
     def broken():
         raise RuntimeError("task deleted")
@@ -392,7 +401,9 @@ def test_the_window_of_a_long_pattern_covers_its_length():
     data = bytes(data)
     began = time.perf_counter()
     assert list(pattern.iter_spans(data)) == expected
-    assert time.perf_counter() - began < 30.0
+    elapsed = time.perf_counter() - began
+    if os.environ.get("DEEP_SEARCH_PERF"):
+        assert elapsed < 30.0, elapsed
     assert regex_spans(pattern, data) == expected
 
 

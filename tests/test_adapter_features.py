@@ -414,7 +414,7 @@ def test_analysis_state_and_skipped_functions(sample_view):
     assert outcome.notes[0].startswith("Analysis was still running (Analyzing (3/10))")
     assert "1 function(s) were skipped by analysis" in outcome.notes[-1]
     assert outcome.counts() == {"functions": 2, "without_text": 0, "analysis_skipped": 1, "lines": 10,
-                                "truncated": False, "cancelled": False}
+                                "truncated": False, "cancelled": False, "lines_cut": 0}
     assert bn_adapter.analysis_note(SimpleNamespace()) is None
 
 
@@ -572,3 +572,21 @@ def test_status_messages_while_annotating(sample_view, monkeypatch):
     bn_adapter.apply_tags(sample_view, [(0x401000 + i, "t") for i in range(3)], 10, messages.append)
     bn_adapter.apply_highlights(sample_view, [0x400010, 0x400013], status=messages.append)
     assert "tagging 2 of 3..." in messages and "highlighting match 1..." in messages
+
+
+def test_il_lines_longer_than_the_limit_are_noted_and_logged():
+    from deep_search.core.text_search import MAX_LINE_CHARS, cut_lines_note
+
+    def token(text):
+        return SimpleNamespace(text=text)
+
+    long_text = "x" * MAX_LINE_CHARS + " needle"
+    function = SimpleNamespace(start=0x1000, name="big", instructions=[([token(long_text)], 0x1000),
+                                                                       ([token("needle")], 0x1004)])
+    del binaryninja.LOG[:]
+    outcome = bn_adapter.run_il_search(SimpleNamespace(), query("needle", "il", il_level="disassembly"),
+                                       functions=[function])
+    assert [hit.address for hit in outcome.hits] == [0x1004]  # the match past the limit is not found ...
+    assert outcome.cut_lines == 1 and outcome.counts()["lines_cut"] == 1  # ... but it is counted
+    assert cut_lines_note(1) in outcome.notes
+    assert ("warn", "Deep Search: " + cut_lines_note(1)) in binaryninja.LOG

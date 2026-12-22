@@ -249,15 +249,24 @@ class ExactPlan:
                 local = begin + 1 if overlapping else max(end, begin + 1)
             position = max(window_end, position + local)
 
-    def _open_matches(self, data: bytes, start: int, stop: int, overlapping: bool,
-                      poller: "_Poller") -> Iterator[Tuple[int, int]]:
+    def check_reach(self, size: int) -> None:
+        """Raise :class:`ParseError` when searching ``size`` bytes at once would need more than MAX_MEMORY.
+
+        Only a pattern with unbounded top-level jumps depends on the size (one
+        array of the searched region's size is kept after every unbounded
+        jump); a scan calls this with its largest read before reading
+        anything, so the search fails at the start instead of part-way.
+        """
         count = len(self.stretches)
-        size = max(0, len(data) - start)
-        if (count - 1) * (size + 1) > MAX_MEMORY:
-            # one array of the region's size is kept after every unbounded jump
+        if self.max_length is None and (count - 1) * (max(0, size) + 1) > MAX_MEMORY:
             raise ParseError("the pattern has too many unbounded jumps for the reach setting (%d jumps over %d bytes "
                              "at once); lower deep_search.unboundedOverlapKiB or use fewer [-] jumps"
                              % (count - 1, size))
+
+    def _open_matches(self, data: bytes, start: int, stop: int, overlapping: bool,
+                      poller: "_Poller") -> Iterator[Tuple[int, int]]:
+        count = len(self.stretches)
+        self.check_reach(len(data) - start)
         region = data[start:]
         run = _Run(region, poller, False)
         viable = run.everywhere()

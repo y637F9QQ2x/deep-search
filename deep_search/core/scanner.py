@@ -40,6 +40,7 @@ import bisect
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, List, Optional, Tuple
 
+from .exact import ExactPlan
 from .matcher import MAX_KEPT_BYTES, Match, Pattern
 from .textutil import short_size
 
@@ -71,7 +72,12 @@ class ScanResult:
     ``exact`` is False when the pattern has no usable maximum length (see
     the module documentation).  ``unreadable`` lists the spans whose reads
     failed, ``unmapped`` the spans outside the known-readable ranges, which
-    were skipped without reading.
+    were skipped without reading.  Each list keeps at most
+    MAX_UNREADABLE_SPANS spans; ``unreadable_dropped``/``unmapped_dropped``
+    count the further spans left out (the byte totals still include them).
+    ``ranges_truncated``/``readable_truncated`` tell that more than
+    MAX_RANGES ranges were given and the rest were ignored.  ``warnings``
+    repeats the notes about such left-out data.
     """
 
     matches: List[Match] = field(default_factory=list)
@@ -88,6 +94,11 @@ class ScanResult:
     overlap: int = 0
     exact: bool = True
     notes: List[str] = field(default_factory=list)
+    unreadable_dropped: int = 0
+    unmapped_dropped: int = 0
+    ranges_truncated: bool = False
+    readable_truncated: bool = False
+    warnings: List[str] = field(default_factory=list)
 
 
 def _is_int(value: object) -> bool:
@@ -117,9 +128,16 @@ def normalize_ranges(segments: Iterable[Any]) -> List[Range]:
     ``end`` attributes (such as Binary Ninja segments); anything else, and
     empty or negative ranges, are ignored.  At most MAX_RANGES items are read.
     """
+    return _normalize(segments)[0]
+
+
+def _normalize(segments: Iterable[Any]) -> Tuple[List[Range], bool]:
+    """:func:`normalize_ranges` and whether items past the first MAX_RANGES were ignored."""
     collected: List[Range] = []
+    truncated = False
     for index, item in enumerate(segments):
         if index >= MAX_RANGES:
+            truncated = True
             break
         found = _as_range(item)
         if found is not None:
@@ -131,7 +149,7 @@ def normalize_ranges(segments: Iterable[Any]) -> List[Range]:
             merged[-1][1] = max(merged[-1][1], end)
         else:
             merged.append([start, end])
-    return [(start, end) for start, end in merged]
+    return [(start, end) for start, end in merged], truncated
 
 
 def overlap_for(pattern: Pattern, unbounded_overlap: int = DEFAULT_UNBOUNDED_OVERLAP) -> Tuple[int, bool]:
@@ -143,12 +161,15 @@ def overlap_for(pattern: Pattern, unbounded_overlap: int = DEFAULT_UNBOUNDED_OVE
     return pattern.max_length, True
 
 
-def _add_span(spans: List[Range], start: int, end: int) -> None:
-    """Record ``[start, end)``, joining it to the previous span when they touch."""
+def _add_span(spans: List[Range], start: int, end: int) -> bool:
+    """Record ``[start, end)``, joining it to the previous span when they touch; False when the list is full."""
     if spans and spans[-1][1] == start:
         spans[-1] = (spans[-1][0], end)
     elif len(spans) < MAX_UNREADABLE_SPANS:
         spans.append((start, end))
+    else:
+        return False
+    return True
 
 
 class _Scanner:
@@ -178,6 +199,8 @@ class _Scanner:
         self.done = 0
         self.kept = 0  # bytes of the matches kept so far (Match.matched_bytes)
         self.shortened = False  # True once matches keep only SHORT_KEPT bytes
+        self.unreadable_tail = -1  # end of the last unreadable span left out of the full list
+        self.unmapped_tail = -1  # end of the last unmapped span left out of the full list
 
     # -- callbacks -----------------------------------------------------
     def stop_requested(self) -> bool:
@@ -281,11 +304,17 @@ class _Scanner:
 
     def skip_unreadable(self, start: int, end: int) -> None:
         self.result.unreadable_bytes += end - start
-        _add_span(self.result.unreadable, start, end)
+        if not _add_span(self.result.unreadable, start, end):
+            if start != self.unreadable_tail:  # a span touching the last left-out one is part of it
+                self.result.unreadable_dropped += 1
+            self.unreadable_tail = end
 
     def skip_unmapped(self, start: int, end: int) -> None:
         self.result.unmapped_bytes += end - start
-        _add_span(self.result.unmapped, start, end)
+        if not _add_span(self.result.unmapped, start, end):
+            if start != self.unmapped_tail:
+                self.result.unmapped_dropped += 1
+            self.unmapped_tail = end
 
     # -- scanning --------------------------------------------------------
     def keep(self, data: bytes, begin: int, finish: int) -> bytes:
@@ -371,6 +400,12 @@ class _Scanner:
         return True
 
 
+def _warn(result: ScanResult, note: str) -> None:
+    """Add ``note`` about left-out data to the notes and the warnings of ``result``."""
+    result.notes.append(note)
+    result.warnings.append(note)
+
+
 def scan(
     read: ReadFunc,
     segments: Iterable[Any],
@@ -394,7 +429,9 @@ def scan(
     skipped without reading and recorded in ``unmapped``, not in
     ``unreadable``).  ``overlap_hint`` is appended to the note
     about patterns without a maximum length.  Matches are returned in
-    ascending address order.
+    ascending address order.  A pattern with so many unbounded jumps that
+    its largest read would need too much memory raises :class:`ParseError`
+    before anything is read.
     """
     if not callable(read):
         raise TypeError("read must be callable")
@@ -412,11 +449,19 @@ def scan(
         raise TypeError("progress must be callable or None")
     if not isinstance(overlap_hint, str):
         raise TypeError("overlap_hint must be a string")
-    ranges = normalize_ranges(segments)
-    known = None if readable is None else normalize_ranges(readable)
+    ranges, ranges_truncated = _normalize(segments)
+    known, readable_truncated = (None, False) if readable is None else _normalize(readable)
     overlap, exact = overlap_for(pattern, unbounded_overlap)
-    result = ScanResult(ranges=ranges, bytes_total=sum(end - start for start, end in ranges), overlap=overlap, exact=exact)
+    result = ScanResult(ranges=ranges, bytes_total=sum(end - start for start, end in ranges), overlap=overlap, exact=exact,
+                        ranges_truncated=ranges_truncated, readable_truncated=readable_truncated)
     chunk = max(chunk_size, overlap)
+    if isinstance(pattern.plan, ExactPlan) and ranges:
+        # The memory of a pattern with unbounded jumps grows with the bytes searched at once: reject it here, before
+        # anything is read, rather than at the first large range (which would lose the matches found before it).
+        largest = max(end - start for start, end in ranges)
+        if known is not None:
+            largest = min(largest, max((end - start for start, end in known), default=0))
+        pattern.plan.check_reach(min(largest, chunk + overlap + max(0, pattern.lookahead)))
     if not exact:
         result.notes.append(
             "The pattern has no maximum length: a match is only found if it ends within %s after the end of "
@@ -428,6 +473,18 @@ def scan(
     for start, end in ranges:
         if not scanner.scan_range(start, end):
             break
+    if ranges_truncated:
+        _warn(result, "Only the first %d address ranges were searched; at least 1 more range was ignored."
+              % MAX_RANGES)
+    if readable_truncated:
+        _warn(result, "Only the first %d mapped ranges were used; at least 1 more was ignored, so the bytes there "
+              "were skipped as unmapped." % MAX_RANGES)
+    if result.unmapped_dropped:
+        _warn(result, "The list of unmapped spans holds the first %d; at least %d more unmapped span(s) are not "
+              "listed (their bytes are counted)." % (MAX_UNREADABLE_SPANS, result.unmapped_dropped))
+    if result.unreadable_dropped:
+        _warn(result, "The list of unreadable spans holds the first %d; at least %d more unreadable span(s) are not "
+              "listed (their bytes are counted)." % (MAX_UNREADABLE_SPANS, result.unreadable_dropped))
     if result.unmapped_bytes:
         result.notes.append(
             "%d byte(s) between the mapped ranges were skipped without reading (nothing is mapped there)."

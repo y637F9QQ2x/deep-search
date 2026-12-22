@@ -24,7 +24,7 @@ it untouched instead of replacing it.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -69,6 +69,7 @@ MAX_HIGHLIGHTS = 100_000
 MAX_STORED_JSON = 1 << 22  # size cap of the separate history and highlight documents of earlier versions
 MAX_STATE_JSON = 1 << 24  # size cap of the state document: a full history and MAX_HIGHLIGHTS records fit
 MAX_JSON_INT_DIGITS = 24
+MAX_KEPT_ENTRY_JSON = 1 << 17  # size cap of a stored query entry that cannot be read but is kept for a later version
 ADDRESS_LIMIT = 1 << 64
 
 
@@ -466,8 +467,12 @@ def _query_dicts(history: Iterable[SearchQuery]) -> List[Dict[str, Any]]:
     return queries
 
 
-def _queries_from(items: List[Any]) -> List[SearchQuery]:
-    """The valid, distinct queries of a stored list (at most MAX_HISTORY)."""
+def _queries_from(items: List[Any], rejected: Optional[List[Any]] = None) -> List[SearchQuery]:
+    """The valid, distinct queries of a stored list (at most MAX_HISTORY).
+
+    Entries that cannot be read are appended to ``rejected`` (when given),
+    so the caller can count them and keep them.
+    """
     result: List[SearchQuery] = []
     for item in items:
         if len(result) >= MAX_HISTORY:
@@ -475,10 +480,22 @@ def _queries_from(items: List[Any]) -> List[SearchQuery]:
         try:
             query = SearchQuery.from_dict(item)
         except ParseError:
+            if rejected is not None:
+                rejected.append(item)
             continue
         if query not in result:
             result.append(query)
     return result
+
+
+def _keepable(item: Any) -> bool:
+    """True for an unreadable stored query entry that is worth writing back: an object of a bounded size."""
+    if not isinstance(item, dict):
+        return False
+    try:
+        return len(dump_json(item)) <= MAX_KEPT_ENTRY_JSON
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return False
 
 
 def history_to_json(history: Iterable[SearchQuery]) -> str:
@@ -486,14 +503,14 @@ def history_to_json(history: Iterable[SearchQuery]) -> str:
     return dump_json({"version": FORMAT_VERSION, "queries": _query_dicts(history)})
 
 
-def history_from_json(text: Any) -> List[SearchQuery]:
-    """Parse a separate history document; invalid entries are dropped, duplicates removed."""
+def history_from_json(text: Any, rejected: Optional[List[Any]] = None) -> List[SearchQuery]:
+    """Parse a separate history document; invalid entries are left out (and added to ``rejected``), duplicates removed."""
     data = load_json(text, "search history")
     _check_version(data, "search history")
     items = data.get("queries")
     if not isinstance(items, list):
         raise ParseError("search history has no query list")
-    return _queries_from(items)
+    return _queries_from(items, rejected)
 
 
 # --------------------------------------------------------------------------
@@ -512,14 +529,19 @@ def _record_lists(records: Iterable[Tuple[int, int]]) -> List[List[int]]:
     return [list(item) for item in sorted(unique)[:MAX_HIGHLIGHTS]]
 
 
-def _records_from(items: List[Any]) -> List[Tuple[int, int]]:
-    """The well-formed, distinct records of a stored list, sorted (at most MAX_HIGHLIGHTS)."""
+def _records_from(items: List[Any], rejected: Optional[List[Any]] = None) -> List[Tuple[int, int]]:
+    """The well-formed, distinct records of a stored list, sorted (at most MAX_HIGHLIGHTS).
+
+    Malformed records are appended to ``rejected`` (when given).
+    """
     unique = set()
     for item in items:
         if len(unique) >= MAX_HIGHLIGHTS:
             break
         if isinstance(item, list) and len(item) == 2 and _valid_address(item[0]) and _valid_address(item[1]):
             unique.add((item[0], item[1]))
+        elif rejected is not None:
+            rejected.append(item)
     return sorted(unique)
 
 
@@ -528,14 +550,14 @@ def highlights_to_json(records: Iterable[Tuple[int, int]]) -> str:
     return dump_json({"version": FORMAT_VERSION, "highlights": _record_lists(records)})
 
 
-def highlights_from_json(text: Any) -> List[Tuple[int, int]]:
-    """Parse a separate highlight document; malformed entries are dropped."""
+def highlights_from_json(text: Any, rejected: Optional[List[Any]] = None) -> List[Tuple[int, int]]:
+    """Parse a separate highlight document; malformed entries are left out (and added to ``rejected``)."""
     data = load_json(text, "highlight records")
     _check_version(data, "highlight record")
     items = data.get("highlights")
     if not isinstance(items, list):
         raise ParseError("highlight records have no list")
-    return _records_from(items)
+    return _records_from(items, rejected)
 
 
 # --------------------------------------------------------------------------
@@ -543,23 +565,51 @@ def highlights_from_json(text: Any) -> List[Tuple[int, int]]:
 # --------------------------------------------------------------------------
 @dataclass(frozen=True)
 class StoredState:
-    """What a database keeps for Deep Search: the search history (newest first) and the highlighted instructions."""
+    """What a database keeps for Deep Search: the search history (newest first) and the highlighted instructions.
+
+    ``unread_queries`` holds the stored query entries this version cannot
+    read (for example a codec this Python does not have) that are worth
+    keeping: :func:`state_to_json` writes them back.  ``dropped_queries``
+    and ``dropped_highlights`` count every entry that could not be read
+    (kept or not).
+    """
 
     history: Tuple[SearchQuery, ...] = ()
     highlights: Tuple[Tuple[int, int], ...] = ()
+    # bookkeeping of what could not be read: not part of the state's value (equality)
+    unread_queries: Tuple[Any, ...] = field(default=(), compare=False)
+    dropped_queries: int = field(default=0, compare=False)
+    dropped_highlights: int = field(default=0, compare=False)
+
+    @property
+    def dropped(self) -> int:
+        """How many stored entries could not be read."""
+        return self.dropped_queries + self.dropped_highlights
 
 
-def state_to_json(history: Iterable[SearchQuery], highlights: Iterable[Tuple[int, int]]) -> str:
-    """The state document of ``history`` (at most MAX_HISTORY queries) and ``highlights`` (sorted, unique)."""
-    return dump_json({"version": FORMAT_VERSION, "queries": _query_dicts(history),
-                      "highlights": _record_lists(highlights)})
+def state_to_json(history: Iterable[SearchQuery], highlights: Iterable[Tuple[int, int]],
+                  unread_queries: Iterable[Any] = ()) -> str:
+    """The state document of ``history`` (at most MAX_HISTORY queries) and ``highlights`` (sorted, unique).
+
+    ``unread_queries`` (raw entries of :attr:`StoredState.unread_queries`)
+    follow the history, as its oldest entries, while it has fewer than
+    MAX_HISTORY entries.
+    """
+    queries = _query_dicts(history)
+    for item in unread_queries:
+        if len(queries) >= MAX_HISTORY:
+            break
+        if _keepable(item) and item not in queries:
+            queries.append(item)
+    return dump_json({"version": FORMAT_VERSION, "queries": queries, "highlights": _record_lists(highlights)})
 
 
 def state_from_json(text: Any) -> StoredState:
     """Parse a state document.
 
     A missing or malformed ``queries`` or ``highlights`` list counts as
-    empty, and invalid entries are dropped; text that is not a state
+    empty; invalid entries are left out of the history and the records
+    and counted (see :class:`StoredState`); text that is not a state
     document raises :class:`ParseError`, and a newer format
     :class:`NewerFormatError`.
     """
@@ -567,5 +617,9 @@ def state_from_json(text: Any) -> StoredState:
     _check_version(data, "Deep Search state")
     queries = data.get("queries")
     records = data.get("highlights")
-    return StoredState(tuple(_queries_from(queries if isinstance(queries, list) else [])),
-                       tuple(_records_from(records if isinstance(records, list) else [])))
+    bad_queries: List[Any] = []
+    bad_records: List[Any] = []
+    history = _queries_from(queries if isinstance(queries, list) else [], bad_queries)
+    highlights = _records_from(records if isinstance(records, list) else [], bad_records)
+    return StoredState(tuple(history), tuple(highlights), tuple(item for item in bad_queries if _keepable(item)),
+                       len(bad_queries), len(bad_records))

@@ -43,7 +43,7 @@ from .core.scanner import (
     normalize_ranges,
     scan,
 )
-from .core.text_search import MAX_LINE_CHARS, line_matcher
+from .core.text_search import MAX_LINE_CHARS, cut_lines_note, line_matcher
 from .core.textutil import truncate
 
 TAG_TYPE_NAME = "Deep Search"
@@ -55,6 +55,7 @@ STATE_KEY = "deep_search.state"
 LEGACY_HISTORY_KEY = "deep_search.history"
 LEGACY_HIGHLIGHTS_KEY = "deep_search.highlights"
 NEWER_STATE_WARNED = "deep_search.newer_state_warned"  # session_data flag: the warning was logged for this view
+DROPPED_STATE_WARNED = "deep_search.dropped_state_warned"  # session_data: what was last logged about unread state
 MAX_TAG_TEXT = 200
 MAX_IL_FUNCTIONS = 200_000
 MAX_LINES_PER_FUNCTION = 200_000
@@ -690,10 +691,12 @@ class IlSearchOutcome:
     cancelled: bool = False
     notes: List[str] = field(default_factory=list)
     scope: str = "All functions"
+    cut_lines: int = 0  # lines searched only in their first MAX_LINE_CHARS characters
 
     def counts(self) -> Dict[str, Any]:
         return {"functions": self.functions, "without_text": self.failed, "analysis_skipped": self.skipped,
-                "lines": self.lines, "truncated": self.truncated, "cancelled": self.cancelled}
+                "lines": self.lines, "truncated": self.truncated, "cancelled": self.cancelled,
+                "lines_cut": self.cut_lines}
 
 
 def _overlaps(function: Any, low: int, high: int) -> bool:
@@ -789,6 +792,8 @@ def run_il_search(
         name = function_name(function)
         start = _function_start(function)
         for address, text in lines:
+            if len(text) > MAX_LINE_CHARS:
+                outcome.cut_lines += 1
             if matches(text[:MAX_LINE_CHARS]):
                 outcome.hits.append(IlHit(address, text, name, start))
                 if len(outcome.hits) >= max_results:
@@ -796,6 +801,10 @@ def run_il_search(
         if len(outcome.hits) >= max_results:
             outcome.truncated = True
             break
+    if outcome.cut_lines:
+        note = cut_lines_note(outcome.cut_lines)
+        outcome.notes.append(note)
+        _warn("Deep Search: " + note)
     if outcome.skipped:
         outcome.notes.append(
             "%d function(s) were skipped by analysis (for example because they are too large) and have little or no "
@@ -1141,6 +1150,8 @@ class _State:
     highlights: List[Tuple[int, int]]
     newer: bool = False
     legacy: Tuple[str, ...] = ()
+    unread: Tuple[Any, ...] = ()  # stored query entries this version cannot read, written back unchanged
+    dropped: int = 0  # stored entries (queries and highlight records) that could not be read
 
 
 def _load_state(bv: Any) -> _State:
@@ -1153,45 +1164,74 @@ def _load_state(bv: Any) -> _State:
     """
     history: List[SearchQuery] = []
     highlights: List[Tuple[int, int]] = []
+    unread: List[Any] = []
+    dropped = 0
     raw = _query_metadata(bv, STATE_KEY)
     if raw is not None:
         try:
             stored = state_from_json(raw)
         except NewerFormatError:
             return _State([], [], newer=True)
-        except ParseError:
+        except ParseError as exc:
             stored = StoredState()  # corrupt: replaced by the next write
+            _warn_once(bv, "corrupt", "Deep Search: the search history and highlight records stored in this database "
+                       "(metadata key '%s') could not be read (%s); they are replaced by the next search."
+                       % (STATE_KEY, exc))
         history, highlights = list(stored.history), list(stored.highlights)
+        unread, dropped = list(stored.unread_queries), stored.dropped
     legacy: List[str] = []
     for key in (LEGACY_HISTORY_KEY, LEGACY_HIGHLIGHTS_KEY):
         raw = _query_metadata(bv, key)
         if raw is None:
             continue
+        rejected: List[Any] = []
         try:
             if key == LEGACY_HISTORY_KEY:
-                history += [query for query in history_from_json(raw) if query not in history]
+                history += [query for query in history_from_json(raw, rejected) if query not in history]
+                unread += [item for item in rejected if isinstance(item, dict) and item not in unread]
             else:
-                highlights = sorted(set(highlights).union(highlights_from_json(raw)))
+                highlights = sorted(set(highlights).union(highlights_from_json(raw, rejected)))
         except NewerFormatError:
             continue
         except ParseError:
             pass  # corrupt: nothing to carry over, removed with the others
+        dropped += len(rejected)
         legacy.append(key)
-    return _State(history[:MAX_HISTORY], highlights[:MAX_HIGHLIGHTS], legacy=tuple(legacy))
+    if dropped:
+        _warn_once(bv, dropped, "Deep Search: %d stored search history or highlight entr%s in this database could not "
+                   "be read (for example a search with an encoding this Python does not have) and %s left out; search "
+                   "history entries are kept in the database for a version that can read them."
+                   % (dropped, "y" if dropped == 1 else "ies", "is" if dropped == 1 else "are"))
+    return _State(history[:MAX_HISTORY], highlights[:MAX_HIGHLIGHTS], legacy=tuple(legacy), unread=tuple(unread),
+                  dropped=dropped)
+
+
+def _warn_once(bv: Any, marker: Any, text: str) -> None:
+    """Log ``text`` about the stored state once per view and session (again when ``marker`` changes)."""
+    try:
+        session = bv.session_data
+        if session.get(DROPPED_STATE_WARNED) == marker:
+            return
+        session[DROPPED_STATE_WARNED] = marker
+    except Exception:
+        pass  # no session store: warn every time
+    _warn(text)
 
 
 def _store_state(bv: Any, state: _State, history: Sequence[SearchQuery],
-                 highlights: Iterable[Tuple[int, int]]) -> bool:
+                 highlights: Iterable[Tuple[int, int]], keep_unread: bool = True) -> bool:
     """Store ``history`` and ``highlights`` as the state of ``bv``; False when nothing was written.
 
-    A state of a newer format is left unchanged.  Once the new document is
-    stored, the legacy documents read into ``state`` are removed: their
-    entries are part of it now.
+    A state of a newer format is left unchanged.  The stored query entries
+    this version could not read are written back after the history (unless
+    ``keep_unread`` is False: the whole history is being cleared).  Once
+    the new document is stored, the legacy documents read into ``state``
+    are removed: their entries are part of it now.
     """
     if state.newer:
         return _keep_newer(bv)
     try:
-        bv.store_metadata(STATE_KEY, state_to_json(history, highlights))
+        bv.store_metadata(STATE_KEY, state_to_json(history, highlights, state.unread if keep_unread else ()))
     except Exception:
         return False
     for key in state.legacy:
@@ -1250,7 +1290,8 @@ def remove_from_history(bv: Any, query: Optional[SearchQuery] = None) -> bool:
     """
     with _METADATA_LOCK:
         state = _load_state(bv)
-        return _store_state(bv, state, [] if query is None else forget(state.history, query), state.highlights)
+        return _store_state(bv, state, [] if query is None else forget(state.history, query), state.highlights,
+                            keep_unread=query is not None)
 
 
 @contextlib.contextmanager
@@ -1300,12 +1341,17 @@ class ClearOutcome:
     cancelled: bool = False
 
 
+LIST_TAGS = object()  # clear_plugin_annotations(tags=...) default: list the tags first
+
+
 def clear_plugin_annotations(bv: Any, label: Optional[str] = None, *, cancelled: Optional[CancelFunc] = None,
-                             status: Optional[StatusFunc] = None) -> ClearOutcome:
+                             status: Optional[StatusFunc] = None, tags: Any = LIST_TAGS) -> ClearOutcome:
     """Remove the plugin's tags (only those of search ``label`` when given) and, for all, its highlights.
 
     Tags are removed one by one as user actions inside one undo step; when
-    they cannot be listed, the whole tag type is removed instead.
+    they cannot be listed, the whole tag type is removed instead.  ``tags``
+    is what :func:`plugin_tags` returned when the caller listed them
+    already (the tags are then not listed again).
     ``cancelled()`` is polled every CANCEL_CHECK_INTERVAL tags or
     highlights; on a cancel what was done stays (in the same undo step) and
     the highlight records not processed yet stay stored, so a later clear
@@ -1316,7 +1362,8 @@ def clear_plugin_annotations(bv: Any, label: Optional[str] = None, *, cancelled:
     with _METADATA_LOCK:
         state = _load_state(bv)
         records: List[Tuple[int, int]] = list(state.highlights) if label is None else []
-        tags = plugin_tags(bv)
+        if tags is LIST_TAGS:
+            tags = plugin_tags(bv)
         remaining: List[Tuple[int, int]] = list(records)
         with undo_group(bv):
             if tags is None:

@@ -101,7 +101,9 @@ def test_json_exports_carry_the_query_and_the_scan():
                         truncated=True, overlap=2)
     scan = scan_json(result)
     assert scan == {"ranges": [[0, 10]], "bytes_total": 10, "bytes_scanned": 8, "unreadable": [[8, 10]],
-                    "unreadable_bytes": 2, "unmapped": [], "unmapped_bytes": 0, "read_errors": 0, "exact": True,
+                    "unreadable_bytes": 2, "unreadable_truncated": False, "unreadable_not_listed": 0, "unmapped": [],
+                    "unmapped_bytes": 0, "unmapped_truncated": False, "unmapped_not_listed": 0,
+                    "ranges_truncated": False, "readable_truncated": False, "read_errors": 0, "exact": True,
                     "overlap": 2, "truncated": True, "cancelled": False}
     gaps = scan_json(ScanResult(ranges=[(0, 10)], unmapped=[(2, 4)], unmapped_bytes=2))
     assert gaps["unmapped"] == [[2, 4]] and gaps["unmapped_bytes"] == 2 and gaps["unreadable"] == []
@@ -149,3 +151,12 @@ def test_mark_position():
     long = "0123456789" * 10
     assert mark_position(long, 50, width=5) == "...56789>>01234..."
     assert mark_position("a\nb", 1) == "a>>\\nb"
+
+
+def test_json_export_marks_span_lists_and_ranges_that_were_cut():
+    result = ScanResult(ranges=[(0, 10)], unreadable=[(1, 2)], unreadable_bytes=5, unreadable_dropped=3,
+                        unmapped=[(4, 5)], unmapped_bytes=2, unmapped_dropped=1, ranges_truncated=True)
+    scan = scan_json(result)
+    assert scan["unreadable_truncated"] is True and scan["unreadable_not_listed"] == 3
+    assert scan["unmapped_truncated"] is True and scan["unmapped_not_listed"] == 1
+    assert scan["ranges_truncated"] is True and scan["readable_truncated"] is False

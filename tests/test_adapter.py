@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -594,3 +595,38 @@ def test_clear_annotations_survives_metadata_removal_failure(sample_view):
     assert bn_adapter.clear_annotations(sample_view) == (0, 0)
     assert bn_adapter.STATE_KEY in sample_view.metadata  # the state was written; the old document is merged again
     assert bn_adapter.clear_annotations(sample_view) == (0, 0)
+
+
+def test_unreadable_stored_entries_are_logged_and_kept(sample_view):
+    from deep_search.core.query import dump_json
+
+    other_python = {"kind": "string", "text": "x", "encoding": "no-such-codec-here"}
+    good = SearchQuery("hex", "4D 5A")
+    sample_view.store_metadata(bn_adapter.STATE_KEY, dump_json(
+        {"version": 1, "queries": [good.to_dict(), other_python], "highlights": [[0x400010, 0x400010], "junk"]}))
+    del binaryninja.LOG[:]
+    assert bn_adapter.load_history(sample_view) == [good]
+    assert bn_adapter.load_highlight_records(sample_view) == [(0x400010, 0x400010)]
+    warnings = [text for level, text in binaryninja.LOG if level == "warn"]
+    assert len(warnings) == 1 and warnings[0].startswith("Deep Search: 2 stored search history or highlight entries")
+    # a later write keeps the entry this version cannot read (behind the history)
+    assert bn_adapter.add_to_history(sample_view, SearchQuery("hex", "90"), 10)
+    stored = json.loads(sample_view.query_metadata(bn_adapter.STATE_KEY))
+    assert stored["queries"][1:] == [good.to_dict(), other_python]
+    assert stored["highlights"] == [[0x400010, 0x400010]]
+    assert bn_adapter.remove_from_history(sample_view, good)
+    # the next load finds 1 unreadable entry (the junk record is gone): logged once more, with the new count
+    assert len([level for level, _text in binaryninja.LOG if level == "warn"]) == 2
+    assert binaryninja.LOG[-1][1].startswith("Deep Search: 1 stored search history or highlight entry")
+    assert other_python in json.loads(sample_view.query_metadata(bn_adapter.STATE_KEY))["queries"]
+    # clearing the whole history clears it too
+    assert bn_adapter.remove_from_history(sample_view)
+    assert json.loads(sample_view.query_metadata(bn_adapter.STATE_KEY))["queries"] == []
+
+
+def test_a_corrupt_state_is_logged_once(sample_view):
+    sample_view.store_metadata(bn_adapter.STATE_KEY, "{corrupt")
+    del binaryninja.LOG[:]
+    assert bn_adapter.load_history(sample_view) == [] and bn_adapter.load_highlight_records(sample_view) == []
+    warnings = [text for level, text in binaryninja.LOG if level == "warn"]
+    assert len(warnings) == 1 and "could not be read" in warnings[0] and bn_adapter.STATE_KEY in warnings[0]
