@@ -118,14 +118,24 @@ class DeltaPlan:
             found: List[int] = []
             seen = 0
             for pattern_delta, table in self.groups:
+                accept: Optional[bytes] = None  # accept[i] is 1 when region[i] is a first byte of this group
                 local = delta.find(pattern_delta, 0, limit)
                 while local >= 0:
-                    if table[region[local]]:
-                        found.append(local)
                     seen += 1
                     if seen % POLL_CANDIDATES == 0:
                         poller.poll()
-                    local = delta.find(pattern_delta, local + 1, limit)
+                    if table[region[local]]:
+                        found.append(local)
+                        local = delta.find(pattern_delta, local + 1, limit)
+                        continue
+                    # Rejected: no start before the next accepted first byte can match, so
+                    # jump there (one C-level find) instead of visiting every rejected hit,
+                    # which a long run of one byte (a zero delta) would make one per byte.
+                    if accept is None:
+                        accept = bytes(region).translate(table)
+                    local = accept.find(1, local + 1, limit)
+                    if local >= 0:
+                        local = delta.find(pattern_delta, local, limit)
             if len(self.groups) > 1:
                 found = sorted(set(found))
             for local in found:

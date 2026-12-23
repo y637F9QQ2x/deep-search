@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import time
+from pathlib import Path
 
 import pytest
 
@@ -82,6 +83,19 @@ def test_xor_forms_of_a_text_use_the_delta_engine():
 ])
 def test_other_xor_searches_keep_their_engine(kwargs):
     assert compile_pattern("secret", "string", variant="xor", **kwargs).engine != "delta"
+
+
+def test_readme_states_when_the_delta_engine_applies():
+    # the README's Limitations bullet names these conditions; keep it and the engine choice in step
+    assert compile_pattern("1234", "string", variant="xor", ignore_case=True).engine == "delta"  # no cased letters
+    assert compile_pattern("abcd", "string", variant="xor", ignore_case=True).engine != "delta"
+    assert compile_pattern("abcd", "string", variant="xor", xor_keys="1-7").engine != "delta"  # 7 forms
+    assert compile_pattern("abcd", "string", variant="xor", xor_keys="1-8").engine == "delta"
+    assert compile_pattern("abcd", "string", variant="xor", xor_keys="1-4",
+                           encoding="utf16le+utf16be").engine == "delta"  # 4 keys x 2 encodings = 8 forms
+    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+    assert "8 or more XOR forms" in readme
+    assert "case-sensitive or the text has no letters that change with case" in readme
 
 
 def test_build_rejects_what_it_cannot_match():
@@ -218,6 +232,34 @@ def test_candidates_poll_the_cancel_callback(monkeypatch):
 
     assert len(list(pattern.iter_matches(b"\x00" * 100, cancelled=count))) == 99
     assert len(calls) >= 99 // 8
+
+
+def test_rejected_runs_are_skipped_not_walked(monkeypatch):
+    # "aaaa" has a zero delta, so every start in a run of one byte is a delta hit; with keys 1-255
+    # the byte "a" itself is never a first byte, so all of them are rejected.  The candidates the
+    # engine visits (one poll each with POLL_CANDIDATES = 1) must not grow with the run length.
+    monkeypatch.setattr(delta_module, "POLL_CANDIDATES", 1)
+    pattern = compile_pattern("aaaa", "string", variant="xor")
+    assert pattern.engine == "delta"
+    calls = []
+
+    def count():
+        calls.append(1)
+        return False
+
+    data = b"a" * (1 << 16)
+    assert list(pattern.iter_matches(data, cancelled=count)) == []
+    assert len(calls) <= 4, len(calls)
+    # runs of a rejected byte between runs of accepted ones still find exactly what the regex finds
+    for overlapping in (False, True):
+        variant = compile_pattern("aaaa", "string", variant="xor", overlapping=overlapping)
+        mixed = (b"a" * 1000 + b"\x05" * 7 + b"a" * 3 + b"\x05\x05\x05\x05" + b"a" * 500 + b"b" * 9) * 3
+        expected = reference_spans(variant.regex, mixed, overlapping)
+        assert expected
+        calls.clear()
+        spans = [(begin, end) for begin, end, _groups in variant.iter_matches(mixed, cancelled=count)]
+        assert spans == expected
+        assert len(calls) <= 2 * len(expected) + 16, (len(calls), len(expected))
 
 
 def test_large_xor_search_finds_every_planted_key():

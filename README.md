@@ -320,12 +320,14 @@ exactly that of searching each range as one buffer, whatever the block size.
   with an upper bound (`{8,256}`), which keeps the work per start position bounded and the
   search cancellable. In overlapping mode any unbounded repeat rescans its run from every
   start.
-* A case-sensitive XOR search in one encoding, or in encodings of the same length (such as
-  UTF-16LE and UTF-16BE), finds every key at once: XORing with one key leaves the difference
-  between neighbouring bytes unchanged, so the search looks for those differences and then
-  checks the key of each place found. With *Ignore case*, or with encodings of different
-  lengths, every XOR key tries its own forms of the text at every offset, which is noticeably
-  slower than a plain search.
+* An XOR search can find every key at once: XORing with one key leaves the difference between
+  neighbouring bytes unchanged, so the search looks for those differences and then checks the
+  key of each place found. This applies when the search has 8 or more XOR forms of the text
+  (one per key and encoding), all of the same length of at least two bytes (one encoding, or
+  encodings of the same length such as UTF-16LE and UTF-16BE), and it is case-sensitive or the
+  text has no letters that change with case. Otherwise (for example *Ignore case* on text with
+  letters, fewer than 8 keys, or encodings of different lengths) every XOR key tries its own
+  forms of the text at every offset, which is noticeably slower than a plain search.
 * A search history or highlight list written by a newer version of Deep Search is not used
   and not changed; while it is stored, searches add no highlights (they could not be recorded
   for *Clear Tags and Highlights...*), and the report says so.
