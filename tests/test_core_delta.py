@@ -96,6 +96,9 @@ def test_readme_states_when_the_delta_engine_applies():
     readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
     assert "8 or more XOR forms" in readme
     assert "case-sensitive or the text has no letters that change with case" in readme
+    # the fallback example counts forms, not keys: 4 keys in two encodings already use the delta engine
+    assert "fewer than 8 XOR forms" in readme
+    assert "fewer than 8 keys" not in readme
 
 
 def test_build_rejects_what_it_cannot_match():

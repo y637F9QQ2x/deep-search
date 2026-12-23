@@ -326,7 +326,7 @@ exactly that of searching each range as one buffer, whatever the block size.
   (one per key and encoding), all of the same length of at least two bytes (one encoding, or
   encodings of the same length such as UTF-16LE and UTF-16BE), and it is case-sensitive or the
   text has no letters that change with case. Otherwise (for example *Ignore case* on text with
-  letters, fewer than 8 keys, or encodings of different lengths) every XOR key tries its own
+  letters, fewer than 8 XOR forms, or encodings of different lengths) every XOR key tries its own
   forms of the text at every offset, which is noticeably slower than a plain search.
 * A search history or highlight list written by a newer version of Deep Search is not used
   and not changed; while it is stored, searches add no highlights (they could not be recorded
