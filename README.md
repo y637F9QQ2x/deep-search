@@ -1,13 +1,13 @@
 # Deep Search
 
-Byte-pattern, YARA hex-string, regular-expression, text-string, integer-value and IL /
-Pseudo C text search for Binary Ninja. Every search runs in a cancellable background task and
-ends in a report whose addresses you can click; matches can also be tagged, highlighted and
-saved as CSV or JSON.
+Deep Search searches a Binary Ninja view for byte patterns, YARA hex strings, regular
+expressions, text strings and integer values, and searches the disassembly, IL and Pseudo C
+text of its functions. Every search runs in a cancellable background task and ends in a report
+whose addresses you can click; matches can also be tagged, highlighted and saved as CSV or JSON.
 
-Deep Search is a small helper that sits next to Binary Ninja's own Find, which already covers
-many of these searches; it adds a few forms and conveniences around them, using notations that
-other projects created (see [Prior art](#prior-art)).
+Binary Ninja's own Find covers many of the same searches. The notations Deep Search reads (YARA
+hex strings, IDA and x64dbg style signatures, YARA's `xor` and `base64` text forms) were
+created by other projects, listed under [Prior art](#prior-art).
 
 ## Installation
 
@@ -79,6 +79,9 @@ Hex bytes in any of these spellings (they can be mixed):
 * a last token made of `x` and `?` is a code-style mask (IDA / x64dbg signatures): in
   `\x48\x8B\x05\x00\x00\x00\x00 xxx????` every `?` turns its byte into a wildcard.
 
+For example, this pattern matches `4D 5A`, any byte, `00`, two more bytes of any value, a byte
+from `50` to `5F` and a byte whose low nibble is `F`:
+
 `4D 5A ?? 00 ?? ?? 5? ?F`
 
 ### YARA hex strings
@@ -99,6 +102,9 @@ YARA's structural rules are enforced: a string or an alternative cannot start or
 jump, `[0]` is invalid, jumps inside an alternation must be bounded and at most 200 bytes, and
 `~??` is rejected. A jump bound can be at most 1048576 and a pattern can span at most 16 MiB.
 
+For example, `MZ` (`4D 5A`), a gap of 2 to 4 bytes, `PE` (`50 45`) or `NE` (`4E 45`), and then
+any byte but `00`:
+
 `{ 4D 5A [2-4] ( 50 45 | 4E 45 ) ~00 }`
 
 Jumps match as few bytes as possible (`01 [0-4] 02` on `01 02 02` matches `01 02`), and the
@@ -107,7 +113,7 @@ need time quadratic in the data for `01 [-] 02`, and exponential in the nesting 
 jump inside an alternation (`( 01 [0-200] ( 01 [0-200] 02 | 03 ) | 03 )`: hours per
 megabyte). Neither is used for them:
 
-* variable jumps at the top level only are matched part by part - each jump-free part is
+* variable jumps at the top level only are matched part by part: each jump-free part is
   searched on its own and the parts are joined,
 * a variable jump inside an alternation, and alternatives that can match the same bytes in a
   row (`( 01 | 01 01 ) ( 01 | 01 01 ) ...`), are matched with bit sets over the whole block:
@@ -132,9 +138,12 @@ A Python `re` regular expression applied to the raw bytes:
 * a pattern that can match the empty string (`a*`, `(MZ)?`) is rejected,
 * capture groups (numbered or named, up to 16) are shown for every match in the report and
   saved in CSV and JSON exports,
-* when more pattern follows a repeat, prefer a bounded repeat: `[\x20-\x7e]{8,256}\x00`
-  rather than `[\x20-\x7e]{8,}\x00` (see *How byte searches work*); the report warns about
-  an unbounded repeat (`*`, `+`, `{n,}`) that more pattern follows.
+* when more pattern follows a repeat, give the repeat an upper bound: write
+  `[\x20-\x7e]{8,256}\x00`, not `[\x20-\x7e]{8,}\x00` (see *How byte searches work* and
+  *Limitations*).
+
+For example, an MZ header whose `e_lfanew` field (offset 0x3C) is 0x40, followed by the PE
+signature at offset 0x40:
 
 `MZ.{58}\x40\x00\x00\x00PE\x00\x00`
 
@@ -150,11 +159,10 @@ rejected.
 
 * *Ignore case* matches every case form of each character: `k` also finds `K` and the Kelvin
   sign, `s` also finds the long s, `σ` finds `Σ` and `ς`. Case forms the encoding cannot
-  represent are skipped. Each character is compared with one character only: the German sharp
-  s does not find `SS`, and ligatures and other case forms of a different length are not tried.
+  represent are skipped; for case forms of a different length, see *Limitations*.
 * *Only where a NUL terminator follows* requires the encoded NUL character right after the text.
-* *Search the text* can also look for every **single-byte XOR** form (keys from *XOR keys*,
-  such as `1-255` or `0x20`), or for the **base64** text of the string at each of the three
+* *Search the text* can also look for every single-byte XOR form (keys from *XOR keys*,
+  such as `1-255` or `0x20`), or for the base64 text of the string at each of the three
   byte alignments (optionally also as UTF-16LE). The report's *Variant* column tells which key,
   encoding or form each match is. Base64 cannot be combined with *Ignore case*.
 * UTF-16 and UTF-32 matches are found at any offset, aligned or not.
@@ -172,8 +180,8 @@ order. The form starts with the pointer size and byte order of the view's archit
 
 ### IL text
 
-Each line of the chosen listing - High Level IL, Pseudo C, Medium Level IL, Low Level IL,
-disassembly, or the SSA form of an IL - is matched against the query:
+Each line of the chosen listing (High Level IL, Pseudo C, Medium Level IL, Low Level IL,
+disassembly, or the SSA form of an IL) is matched against the query:
 
 * **Text** (the default) - the query is a substring of the line. Lines and query are
   normalized first: runs of whitespace become one space, a space next to punctuation is
@@ -198,56 +206,68 @@ because they are too large), which have little or no text until you analyze them
 
 ## Results
 
-* **Report** - a Markdown report whose title names the search. Each row has the address (a
-  link: click it to go there), length, location (function and offset, or for data the
-  containing data variable or symbol, and the sections), the first 16 bytes and their ASCII
-  form; when they apply, the file offset (raw file searches), the variant (XOR key, encoding,
-  base64 form, byte order), the capture groups of a regex, and up to three code or data
-  references to the match (setting `deep_search.findReferences`). IL reports list the address,
-  the function (a link to its start) and the line. A report shows the first 2000 results;
-  *Save Last Results...* saves all of them. Names and text from the binary are escaped, so they
-  cannot inject Markdown or HTML.
-* **Tags** - with `deep_search.tagResults` on, every match gets a `Deep Search` tag (an address
-  tag of the containing function, otherwise a data tag) whose text names the search. The same
-  tag is not added twice to one address; the report says how many matches were already tagged.
-* **Highlights** - with `deep_search.highlightInstructions` on, the instructions containing the
-  matches are highlighted cyan. Instructions that already have a highlight (your own color, or
-  one set by an earlier search) are left unchanged. *Clear Tags and Highlights...* resets only
-  highlights that are still cyan, so instructions you re-colored are left alone.
-* **Cancelling** - a search that is cancelled adds no tags or highlights (the report says so),
-  and cancelling while the matches are being tagged or highlighted stops there; what was added
-  until then stays.
-* **Clearing** - *Clear Tags and Highlights...* offers to remove everything or only the tags of
-  one search (including function tags of the `Deep Search` type), says how many tags and
-  highlights that is, asks for confirmation, then removes them in a background task that can be
-  cancelled, and reports what it removed and how many tags could not be removed. Tags are
-  removed as one undo step; after a cancel, the highlights not reached yet stay recorded for the
-  next clear.
-* **Undo** - tags and highlights of one search are applied as a single undo step.
-* **Saving** - a file name in *Save results to* (or *Save Last Results...*, which writes the
-  file in a background task) writes all results as JSON when the name ends in `.json`,
-  otherwise as CSV. CSV cells that a spreadsheet would run as a formula (starting with `=`, `+`,
-  `-` or `@`) are prefixed with `'`. Each match carries up to 4096 of its bytes (`complete`
-  tells whether that is all of them); after 256 MiB of match bytes in one search, further
-  matches carry only their first 64 bytes, and the report says so. JSON exports
-  also contain the search itself (`query`, the same fields the history stores, so it can be run
-  again) and what was covered (`scan`: ranges, bytes scanned, unreadable spans, unmapped gaps,
-  whether the search was exact, truncated or cancelled; for IL searches, `search` with the
-  function and line counts).
-* **History** - the last searches (default 20) are stored in the database metadata, together
-  with the list of instructions Deep Search highlighted, as one versioned document
-  (`deep_search.state`); a selection search remembers its range. The history list shows the
-  scope of each search (`hex 4D 5A in executable segments [overlapping]`), so similar entries
-  can be told apart. Removing an entry or clearing the history confirms what was done. The
-  separate history and highlight lists of earlier versions (`deep_search.history`,
-  `deep_search.highlights`) are read as well and moved into `deep_search.state` the next time
-  it is written, so they carry over on upgrade. State written by a newer version of Deep
-  Search is left unchanged (the log says so once) instead of being replaced.
-* **Find Next / Find Previous** - repeat the most recent byte search from the cursor and move
-  the view to the nearest match that starts after (or before) it; every start position counts,
-  as with *Report overlapping matches*. Past the last match they wrap around to the first one
-  of the search scope (and before the first, to the last), noting it in the log; only a scope
-  without any match is reported. They do not work for raw file searches.
+### Report
+
+Each search ends in a Markdown report whose title names the search. Each row has the address
+(a link: click it to go there), length, location (function and offset, or for data the
+containing data variable or symbol, and the sections), the first 16 bytes and their ASCII form;
+when they apply, the file offset (raw file searches), the variant (XOR key, encoding, base64
+form, byte order), the capture groups of a regex, and up to three code or data references to
+the match (setting `deep_search.findReferences`). IL reports list the address, the function (a
+link to its start) and the line. A report shows the first 2000 results; *Save Last Results...*
+saves all of them. Names and text from the binary are escaped, so they cannot inject Markdown
+or HTML.
+
+### Tags and highlights
+
+With `deep_search.tagResults` on, every match gets a `Deep Search` tag (an address tag of the
+containing function, otherwise a data tag) whose text names the search. The same tag is not
+added twice to one address; the report says how many matches were already tagged. With
+`deep_search.highlightInstructions` on, the instructions containing the matches are colored
+cyan. Instructions that already have a highlight color (your own, or one set by an earlier
+search) keep it. The tags and highlights of one search are applied as a single undo step. A
+cancelled search adds no tags or highlights (the report says so), and cancelling while the
+matches are being tagged or highlighted stops there; what was added until then stays.
+
+*Clear Tags and Highlights...* offers to remove everything or only the tags of one search
+(including function tags of the `Deep Search` type), says how many tags and highlights that is,
+and asks for confirmation. It then removes them in a background task that can be cancelled and
+reports what it removed and how many tags could not be removed. It resets an instruction's
+color only while it is still cyan, so instructions you re-colored keep your color. Tags are
+removed as one undo step; after a cancel, the highlights not reached yet stay recorded for the
+next clear.
+
+### Saving
+
+A file name in *Save results to* (or *Save Last Results...*, which writes the file in a
+background task) writes all results as JSON when the name ends in `.json`, otherwise as CSV.
+CSV cells that a spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) are
+prefixed with `'`. Each match carries up to 4096 of its bytes (`complete` tells whether that is
+all of them); after 256 MiB of match bytes in one search, further matches carry only their
+first 64 bytes, and the report says so. JSON exports also contain the search itself (`query`,
+the same fields the history stores, so it can be run again) and what was covered (`scan`:
+ranges, bytes scanned, unreadable spans, unmapped gaps, whether the search was exact, truncated
+or cancelled; for IL searches, `search` with the function and line counts).
+
+### History
+
+The last searches (default 20) are stored in the database metadata, together with the list of
+instructions Deep Search highlighted, as one versioned document (`deep_search.state`); a
+selection search remembers its range. The history list shows the scope of each search
+(`hex 4D 5A in executable segments [overlapping]`), so similar entries can be told apart.
+Removing an entry or clearing the history confirms what was done. The separate history and
+highlight lists of earlier versions (`deep_search.history`, `deep_search.highlights`) are read
+as well and moved into `deep_search.state` the next time it is written, so they carry over on
+upgrade. State written by a newer version of Deep Search is left unchanged (the log says so
+once) instead of being replaced.
+
+### Find Next Match and Find Previous Match
+
+These commands repeat the most recent byte search from the cursor and move the view to the
+nearest match that starts after (or before) it; every start position counts, as with *Report
+overlapping matches*. Past the last match they wrap around to the first one of the search scope
+(and before the first, to the last), noting it in the log; only a scope without any match is
+reported. They do not work for raw file searches.
 
 ## Settings
 
@@ -256,7 +276,7 @@ The settings are in the **Deep Search** group of Binary Ninja's settings.
 | Setting | Title | Default | Description |
 |---|---|---|---|
 | `deep_search.maxResults` | Maximum results | 10000 | A search stops after this many matches (1 to 1000000). |
-| `deep_search.tagResults` | Tag results | true | Tag every match with a `Deep Search` tag; this is the switch for tagging. |
+| `deep_search.tagResults` | Tag results | true | Tag every match with a `Deep Search` tag. |
 | `deep_search.maxTags` | Maximum tags per search | 1000 | Only the first matches of a search get tags (1 to 100000). |
 | `deep_search.highlightInstructions` | Highlight matching instructions | false | Highlight the instructions that contain a match. |
 | `deep_search.findReferences` | Show references to matches | true | Show up to three code and data references to each byte match. |
@@ -292,7 +312,7 @@ exactly that of searching each range as one buffer, whatever the block size.
   block, lookahead 1 KiB past the longest possible match; for patterns without a maximum length,
   lookahead sees only the current read window.
 * A regex whose every alternative starts with `^` or `\A` matches only at the start of a
-  searched range, and one whose every alternative ends with `$` or `\Z` only at its end - never
+  searched range, and one whose every alternative ends with `$` or `\Z` only at its end, not
   next to an unreadable hole or a block boundary. `$` (like Python's) also matches just before a
   final `\n`; use `\Z` for the exact end. An anchor inside only some alternatives
   (`(^MZ|PE)`) is not checked this way.
@@ -327,7 +347,7 @@ exactly that of searching each range as one buffer, whatever the block size.
   encodings of the same length such as UTF-16LE and UTF-16BE), and it is case-sensitive or the
   text has no letters that change with case. Otherwise (for example *Ignore case* on text with
   letters, fewer than 8 XOR forms, or encodings of different lengths) every XOR key tries its own
-  forms of the text at every offset, which is noticeably slower than a plain search.
+  forms of the text at every offset, so the matching work grows with the number of keys.
 * A search history or highlight list written by a newer version of Deep Search is not used
   and not changed; while it is stored, searches add no highlights (they could not be recorded
   for *Clear Tags and Highlights...*), and the report says so.
