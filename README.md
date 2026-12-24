@@ -102,8 +102,8 @@ YARA's structural rules are enforced: a string or an alternative cannot start or
 jump, `[0]` is invalid, jumps inside an alternation must be bounded and at most 200 bytes, and
 `~??` is rejected. A jump bound can be at most 1048576 and a pattern can span at most 16 MiB.
 
-For example, `MZ` (`4D 5A`), a gap of 2 to 4 bytes, `PE` (`50 45`) or `NE` (`4E 45`), and then
-any byte but `00`:
+For example, this pattern matches `MZ` (`4D 5A`), a gap of 2 to 4 bytes, `PE` (`50 45`) or `NE`
+(`4E 45`), and then any byte but `00`:
 
 `{ 4D 5A [2-4] ( 50 45 | 4E 45 ) ~00 }`
 
@@ -142,8 +142,8 @@ A Python `re` regular expression applied to the raw bytes:
   `[\x20-\x7e]{8,256}\x00`, not `[\x20-\x7e]{8,}\x00` (see *How byte searches work* and
   *Limitations*).
 
-For example, an MZ header whose `e_lfanew` field (offset 0x3C) is 0x40, followed by the PE
-signature at offset 0x40:
+For example, this pattern matches an MZ header whose `e_lfanew` field (offset 0x3C) is 0x40,
+followed by the PE signature at offset 0x40:
 
 `MZ.{58}\x40\x00\x00\x00PE\x00\x00`
 
