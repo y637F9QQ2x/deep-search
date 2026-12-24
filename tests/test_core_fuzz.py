@@ -1,6 +1,6 @@
 """Seeded fuzzing of every parser and of the scanner.
 
-Every parser must either return a valid result or raise ParseError - never
+Every parser must either return a valid result or raise ParseError, never
 IndexError, struct.error, RecursionError, MemoryError or anything else.
 Valid results are checked against invariants (round trips, a brute-force
 reference matcher, whole-buffer search).  All generators are seeded, so a

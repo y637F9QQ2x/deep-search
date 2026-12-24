@@ -7,7 +7,7 @@ bytes regular expression built only from ``\\xNN`` escapes:
 * ``??`` becomes ``.`` (a run of them ``.{n}``; every pattern uses ``re.DOTALL``),
 * masks and ``~`` negations become character classes such as
   ``[\\x40-\\x4f]``, ``[\\x0d\\x1d...\\xfd]`` or ``[^\\x00]``,
-* a jump ``[N-M]`` becomes ``.{N,M}?`` - the non-greedy form of ``.{N,M}``,
+* a jump ``[N-M]`` becomes ``.{N,M}?`` (the non-greedy form of ``.{N,M}``),
   so a jump spans as few bytes as possible,
 * an alternation becomes a non-capturing group ``(?:...|...)``.
 

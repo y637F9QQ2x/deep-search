@@ -827,7 +827,7 @@ def _string_plan(
     Returns the distinct plain sequences ``(encoding, elements)`` and, for the
     base64 variants, ``(label, bytes)`` of every base64 form.  Raises
     :class:`ParseError` for a character an encoding cannot represent, for
-    ignore case with base64, and - before anything big is built - when the
+    ignore case with base64, and (before anything big is built) when the
     forms would together be longer than MAX_VARIANT_BYTES (the same total
     :func:`_compile_string` checks once they exist, so the accepted inputs
     are the same) or, for XOR forms, would together cost more than
@@ -1121,7 +1121,7 @@ def slow_regex_warning(text: str, overlapping: bool = False) -> Optional[str]:
     """A warning when a regular expression can take time quadratic in a run of bytes, else ``None``.
 
     An unbounded repeat (``*``, ``+``, ``{n,}``) that is followed by more
-    pattern - ``[\\x20-\\x7e]{8,}\\x00``, ``.*PE`` - rescans a long run of
+    pattern (``[\\x20-\\x7e]{8,}\\x00``, ``.*PE``) rescans a long run of
     the bytes it accepts from every start position inside the run when the
     rest does not match.  In overlapping mode any unbounded repeat does.
     """
@@ -1305,9 +1305,9 @@ def check_pattern(
 ) -> None:
     """Raise :class:`ParseError` for the inputs :func:`compile_pattern` rejects, without its cost for text strings.
 
-    A text string is checked as :func:`compile_pattern` checks it - the
+    A text string is checked as :func:`compile_pattern` checks it (the
     options, the text, the encodings, the XOR keys and the projected size of
-    all its forms - but none of its XOR or base64 forms, its combined
+    all its forms), but none of its XOR or base64 forms, its combined
     alternation or its regular expressions is built, so even the longest
     accepted text takes a fraction of a second.  Every other kind is
     compiled; its cost is bounded by the MAX_PATTERN_CHARS limit of the text.
